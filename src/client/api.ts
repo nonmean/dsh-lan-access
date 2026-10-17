@@ -11,13 +11,15 @@ export interface LanAccessState {
   /** The persisted enabled flag. */
   enabled: boolean
   /** The current webserver bind host. */
-  host: '127.0.0.1' | '0.0.0.0' | null
+  host: string | null
   /** The current webserver port. */
   port: number | null
   /** Whether a bind change is currently being applied. */
   pending: boolean
-  /** LAN IPv4 literals served while bound to all interfaces. */
+  /** Selectable concrete local IPv4 and IPv6 addresses. */
   addresses: string[]
+  bindHost: string | null
+  migrationRequired: boolean
   /** The LAN URL to open from other devices, when one is served. */
   url: string | null
 }
@@ -68,10 +70,29 @@ export function getState(signal?: AbortSignal): Promise<LanAccessState> {
 }
 
 /** Persist and apply one enabled value (the host restarts the web server). */
-export function setEnabled(enabled: boolean): Promise<LanAccessState> {
+export function setEnabled(enabled: boolean, bindHost?: string): Promise<LanAccessState> {
   return call('/lan-access', {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ enabled }),
+    body: JSON.stringify({ enabled, bindHost }),
   })
+}
+
+/**
+ * Mint the authenticated URL for the selected bind. Fetched before the toggle
+ * (the rebind cuts off the POST response) so the page can navigate to the new
+ * origin instead of retrying the one it is losing. Loopback pages only; any
+ * failure returns null and the row falls back to the plain address link.
+ */
+export async function getHandoffUrl(bindHost: string, signal?: AbortSignal): Promise<string | null> {
+  try {
+    const response = await fetch(`/lan-access/handoff?host=${encodeURIComponent(bindHost)}`, {
+      signal,
+      headers: { accept: 'application/json' },
+    })
+    const body = await response.json() as { ok?: boolean; value?: { url?: unknown } }
+    return body.ok === true && typeof body.value?.url === 'string' ? body.value.url : null
+  } catch {
+    return null
+  }
 }

@@ -18,10 +18,14 @@
 # overrides the bundle default (loopback) with an expression that reads the
 # live `lanAccess` service provided by the plugin — every webserver fiber
 # (re)start evaluates it, so a post-boot user-patch re-apply converges to the
-# same host instead of reverting to loopback. The port keeps its original
-# expression. Both keys are restated because a patch row replaces the target
-# row's whole config. Drop this row to pin the bind in a later patch layer.
+# same host instead of reverting to loopback. The port and TLS retain their invocation expressions; compression uses
+# the shipped Web defaults. Every key is restated because a patch row
+# replaces the target row's whole config. Drop this row to pin the bind in a later patch layer.
 - id: webserver
   config:
     host: !!js ctx.get('lanAccess')?.host ?? '127.0.0.1'
     port: !!js ctx.webStartup.port ?? 3080
+    tls: !!js ctx.webStartup.tls
+    compression: gzip
+    compressionLevel: 1
+    compressionThresholdBytes: 1024

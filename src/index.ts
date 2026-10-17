@@ -1,52 +1,27 @@
-/**
- * dsh-lan-access host half: owns the web GUI's bind host.
- *
- * The webserver row binds loopback by default. This plugin owns a persisted
- * `lan-access` flag (`enabled: true` = bind all interfaces) in its own
- * `$DSH_HOME/lan-access.json` and converges the running webserver to it:
- *
- * - at boot, once the webserver exists, the persisted value is applied once
- *   (a mismatch restarts the webserver fiber);
- * - a toggle writes the flag, then restarts the webserver fiber directly
- *   (`fiber.update(config, noSave)`), so the General-settings switch takes
- *   effect immediately without a profile-config reload;
- * - a fenced /lan-access JSON route (GET state, POST set) lets the browser
- *   settings row read and flip the switch. The fence accepts loopback or the
- *   deployment's trusted authorities, read live from the connection row so
- *   LAN clients are admitted exactly when the /api gateway admits them.
- *
- * Rebinding restarts the webserver fiber, which cascades to every dependent
- * row (web-runtime, connection, api gateway…): web-runtime re-samples the
- * LAN trust snapshot and the connection row re-reads it, so the /api fence
- * admits the LAN authorities after an enable and drops them after a disable.
- *
- * The webserver is read lazily (`ctx.get`) and never injected, so this
- * plugin's own fiber survives the webserver restart it triggers.
- *
- * The flag is plugin-owned on purpose: a harness `settings` write reconciles
- * the whole profile inside an HMR transaction, and restarting the webserver
- * from that transaction would bake its async context into the new server.
- */
+/** LAN-access controller with a persisted, explicitly selected local bind address. */
 import { AsyncResource } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir, networkInterfaces } from 'node:os'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { Context } from '@deepseek-ai/cordis'
+import { availableAddresses, selectAddress, listenerUrl, temporaryAddresses } from './bind-address.ts'
 
 /** Bind host values the webserver schema accepts. */
-export type LanAccessHost = '127.0.0.1' | '0.0.0.0'
+export type LanAccessHost = string
 
 /** File name of the plugin-owned persisted state under the harness home. */
 export const LAN_ACCESS_STATE_FILE = 'lan-access.json'
 
 /** The plugin's persisted state (owned by the plugin, not the settings plane). */
 export interface LanAccessPersistedState {
-  /** Whether the webserver should bind all interfaces (0.0.0.0). */
+  /** Whether the selected local interface should be exposed. */
   enabled: boolean
+  /** Selected concrete local interface address. */
+  bindHost?: string
 }
 
 /**
@@ -63,27 +38,36 @@ function lanAccessStatePath(ctx: Context): string {
   return join(home, LAN_ACCESS_STATE_FILE)
 }
 
-/** Read the persisted flag; a missing or unreadable file means loopback (the safe default). */
-function readPersistedEnabled(ctx: Context): boolean {
+/** Read plugin-owned settings. Only a missing file uses the disabled default. */
+function readPersistedState(ctx: Context): LanAccessPersistedState {
+  let text: string
   try {
-    const raw = JSON.parse(readFileSync(lanAccessStatePath(ctx), 'utf8')) as { enabled?: unknown }
-    return raw.enabled === true
-  } catch {
-    return false
+    text = readFileSync(lanAccessStatePath(ctx), 'utf8')
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { enabled: false }
+    throw error
   }
+  const raw: unknown = JSON.parse(text)
+  if (raw === null || typeof raw !== 'object' || !('enabled' in raw) || typeof raw.enabled !== 'boolean'
+    || ('bindHost' in raw && typeof raw.bindHost !== 'string')) {
+    throw new Error(`LAN access: invalid state in ${lanAccessStatePath(ctx)}; expected { enabled: boolean, bindHost?: string }`)
+  }
+  return { enabled: raw.enabled, ...('bindHost' in raw && typeof raw.bindHost === 'string' ? { bindHost: raw.bindHost } : {}) }
 }
 
-/** Persist the flag (single-key document under the harness home). */
-function persistEnabled(ctx: Context, enabled: boolean): void {
+/** Persist the selected address and enabled flag in the plugin-owned file. */
+function persistState(ctx: Context, state: LanAccessPersistedState): void {
   const path = lanAccessStatePath(ctx)
   mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify({ enabled }, null, 2) + '\n', 'utf8')
+  writeFileSync(path, JSON.stringify(state, null, 2) + '\n', 'utf8')
 }
 
 /** One webserver service slice this plugin reads. */
 export interface LanAccessWebServer {
   readonly host: LanAccessHost
-  readonly port: number
+  readonly port: number | undefined
+  readonly protocol: 'http:' | 'https:'
+  getOrigin(): string
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
@@ -100,7 +84,7 @@ export interface LanAccessLoaderEntry {
   fiber?: {
     config?: unknown
     /** Restart this fiber with new config; `noSave` suppresses a tree write-back. */
-    update?(config: unknown, noSave?: boolean): void
+    update?(config: unknown, noSave?: boolean): void | Promise<void>
   }
 }
 
@@ -108,6 +92,12 @@ export interface LanAccessLoaderEntry {
 export interface LanAccessLoader {
   entries(): Iterable<LanAccessLoaderEntry>
   update(id: string, options: { config?: unknown }): Promise<void>
+}
+
+/** The host connection face used to mint an authenticated URL for the new origin. */
+export interface LanAccessHostConnection {
+  /** Append this process's launch token to a clean application URL. */
+  authenticatedUrl(baseUrl: string): string
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -157,97 +147,6 @@ class LanAccessHttpError extends Error {
   }
 }
 
-/** Interface names that never carry the machine's routable LAN address. */
-const VIRTUAL_INTERFACE = /^(docker|veth|br-|vmnet|utun|tun|tap|tailscale|wg|vbox|virbr|lo|bridge|ppp)/i
-
-/** Interface names that typically carry the primary LAN address (physical NICs). */
-const PHYSICAL_INTERFACE = /^(en|eth|wlan|ens|enp|wl|awdl)/i
-
-/** One candidate LAN address with its interface name. */
-interface LanAddressCandidate {
-  address: string
-  name: string
-  physical: boolean
-}
-
-/**
- * The machine's LAN IPv4 literals, primary first. Nothing is hard-coded: every
- * address is read live from the OS network interfaces of the machine running
- * the DSH server, virtual interfaces (docker/vpn/bridge/loopback) are
- * filtered out, and physical NICs (en0, eth0, wlan0, …) rank ahead of the
- * rest so the first entry is the address another machine on the LAN should
- * open.
- * The /api trust fence admits every returned literal, so any of them works.
- */
-function lanAddresses(): string[] {
-  const candidates: LanAddressCandidate[] = []
-  for (const [name, ifaces] of Object.entries(networkInterfaces())) {
-    for (const iface of ifaces ?? []) {
-      if (iface === undefined || iface.family !== 'IPv4' || iface.internal) continue
-      if (VIRTUAL_INTERFACE.test(name)) continue
-      candidates.push({ address: iface.address, name, physical: PHYSICAL_INTERFACE.test(name) })
-    }
-  }
-  const byAddress = new Map<string, LanAddressCandidate>()
-  for (const candidate of candidates) {
-    const existing = byAddress.get(candidate.address)
-    if (existing === undefined || (candidate.physical && !existing.physical)) {
-      byAddress.set(candidate.address, candidate)
-    }
-  }
-  return [...byAddress.values()]
-    .sort((left, right) => Number(right.physical) - Number(left.physical))
-    .map(candidate => candidate.address)
-}
-
-/** Cached primary address (the default-route interface IPv4). */
-let primaryCache: { address: string; at: number } | undefined
-/** How long a resolved primary address stays fresh (routing rarely changes). */
-const PRIMARY_TTL_MS = 30_000
-
-/** The interface owning the default route, from the OS routing table. */
-function defaultRouteInterfaceName(): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    // macOS/BSD: `route -n get default` prints `interface: en0`.
-    // Linux: `ip route show default` prints `... dev eth0 ...`.
-    const [file, args] = process.platform === 'linux'
-      ? ['ip', ['route', 'show', 'default']] as const
-      : ['route', ['-n', 'get', 'default']] as const
-    execFile(file, args, { timeout: 1500, windowsHide: true }, (error, stdout) => {
-      if (error !== null) {
-        resolve(undefined)
-        return
-      }
-      const text = String(stdout)
-      const mac = /interface:\s*(\S+)/.exec(text)
-      const linux = /\bdev\s+(\S+)/.exec(text)
-      resolve(mac?.[1] ?? linux?.[1])
-    })
-  })
-}
-
-/**
- * The ONE address another machine should open: the IPv4 of the interface that
- * owns the default route (the NIC the LAN actually reaches the machine
- * through), falling back to the first physical-NIC candidate. The row shows
- * only this address; the /api fence still admits every LAN literal.
- */
-async function primaryLanAddress(): Promise<string | undefined> {
-  const now = Date.now()
-  if (primaryCache !== undefined && now - primaryCache.at < PRIMARY_TTL_MS) {
-    return primaryCache.address
-  }
-  const ifaceName = await defaultRouteInterfaceName()
-  let address: string | undefined
-  if (ifaceName !== undefined) {
-    const iface = networkInterfaces()[ifaceName]?.find(candidate =>
-      candidate !== undefined && candidate.family === 'IPv4' && !candidate.internal)
-    address = iface?.address
-  }
-  address ??= lanAddresses()[0]
-  primaryCache = { address, at: now }
-  return address
-}
 /* ── browser-trust fence (behaviorally identical to the /api gateway's fence
    in @deepseek-ai/dsh-client-connection; helpers restated because the package
    does not export them and this plugin must not depend on its internals).
@@ -296,12 +195,13 @@ function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[]): bool
 }
 
 /** Decide whether one request may reach the plugin route. */
-function isTrustedApiRequest(req: IncomingMessage, trustedHosts: readonly string[]): boolean {
+function isTrustedApiRequest(req: IncomingMessage, trustedHosts: readonly string[], bindHost?: string): boolean {
   const host = header(req.headers, 'host')
   if (host === undefined) return false
   const hostUrl = parseAuthority(host)
   if (hostUrl === undefined) return false
-  if (!isLoopbackHostname(hostUrl.hostname) && !isTrustedAuthority(hostUrl, trustedHosts)) return false
+  const bindHostname = bindHost === undefined ? undefined : new URL(listenerUrl(bindHost, 80, false)).hostname
+  if (!isLoopbackHostname(hostUrl.hostname) && hostUrl.hostname !== bindHostname && !isTrustedAuthority(hostUrl, trustedHosts)) return false
   if (header(req.headers, 'sec-fetch-site') === 'cross-site') return false
   const origin = header(req.headers, 'origin')
   if (origin === undefined) return true
@@ -326,8 +226,12 @@ export interface LanAccessState {
   port: number | null
   /** Whether a bind change is currently being applied. */
   pending: boolean
-  /** LAN IPv4 literals served while bound to all interfaces. */
+  /** Selectable concrete local interface addresses. */
   addresses: string[]
+  /** Saved interface selection, including while disabled. */
+  bindHost: string | null
+  /** Existing enabled settings need an explicit address before exposure. */
+  migrationRequired: boolean
   /** The LAN URL to open from other devices, when one is served. */
   url: string | null
 }
@@ -338,9 +242,8 @@ function trustedHostsOf(loader: LanAccessLoader): string[] {
     if (entry.options.name !== CONNECTION_ROW) continue
     // Prefer the fiber's RESOLVED config (the post-interpolation value the
     // /api fence itself reads): the composed row carries
-    // `trustedHosts: !!js ctx.webRuntime.trustedHosts`, which only the
-    // connection fiber may evaluate. The fiber re-resolves after a rebind
-    // (web-runtime re-provisions the LAN snapshot), so the fence stays live.
+    // `trustedHosts: !!js ctx.webStartup.trustedHosts`, which only the
+    // connection fiber may evaluate. The listener bind IP is accepted separately from these authorities.
     const fiberConfig = (entry as { fiber?: { config?: unknown } }).fiber?.config as
       { trustedHosts?: unknown } | undefined
     const raw = fiberConfig?.trustedHosts
@@ -615,7 +518,7 @@ async function handleRpc(
   res: ServerResponse,
   log?: (method: string, ok: boolean, code?: string, ns?: string, namespaces?: string[]) => void,
 ): Promise<void> {
-  if (!isTrustedApiRequest(req, trustedHostsOf(loader))) {
+  if (!isTrustedApiRequest(req, trustedHostsOf(loader), (ctx.get('webServer') as LanAccessWebServer | undefined)?.host)) {
     writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'request origin is not trusted' } })
     return
   }
@@ -654,9 +557,14 @@ async function handleRpc(
  */
 export function apply(ctx: Context): void {
   const loader = ctx.loader
-  // The persisted flag, owned by the plugin (see `persistEnabled`). Read once
+  // The persisted flag, owned by the plugin (see `persistState`). Read once
   // at mount; the `/lan-access` POST advances it.
-  let currentEnabled = readPersistedEnabled(ctx)
+  const saved = readPersistedState(ctx)
+  let migrationRequired = saved.enabled && saved.bindHost === undefined
+  let currentEnabled = saved.enabled && !migrationRequired
+  let currentBindHost = saved.bindHost
+  if (currentEnabled) currentBindHost = selectAddress(currentBindHost!)
+  if (migrationRequired) ctx.logger.warn('LAN access needs an explicit local IP; serving loopback until an address is selected in Settings → General')
   // The live bind-host source for the webserver row's `host` expression
   // (`!!js ctx.get('lanAccess')?.host ?? '127.0.0.1'`, composed by this
   // plugin's bundle patch). Provided by this fiber, which depends only on the
@@ -668,7 +576,7 @@ export function apply(ctx: Context): void {
   // context into the new server and make every later settings write nest).
   ctx.provide('lanAccess', {
     get host(): LanAccessHost {
-      return currentEnabled ? '0.0.0.0' : '127.0.0.1'
+      return currentEnabled ? currentBindHost! : '127.0.0.1'
     },
   } satisfies LanAccessBindService)
   // Client boot diagnostics (the last few browser reports; debug aid).
@@ -706,11 +614,15 @@ export function apply(ctx: Context): void {
   }
 
   /** Queue one bind convergence; no-ops when the webserver already binds the desired host. */
-  const enqueueApply = (enabled: boolean): Promise<void> => {
+  const enqueueApply = (enabled: boolean, bindHost = currentBindHost, persist = false): Promise<void> => {
     pendingCount += 1
     const task = applying.then(() => applyScope.runInAsyncScope(async () => {
       const server = serverOf()
-      const desiredHost: LanAccessHost = enabled ? '0.0.0.0' : '127.0.0.1'
+      const selected = enabled ? selectAddress(bindHost ?? '') : bindHost
+      const desiredHost = enabled ? selected! : '127.0.0.1'
+      if (persist) persistState(ctx, { enabled, ...(selected === undefined ? {} : { bindHost: selected }) })
+      currentBindHost = selected
+      if (persist) migrationRequired = false
       // Advance the service snapshot first: a later recompose of the webserver
       // row (from `lanAccess.host`) must see the value we converge to.
       currentEnabled = enabled
@@ -726,15 +638,15 @@ export function apply(ctx: Context): void {
       // tree back to cordis.yml, whose Include watcher then hot-reloads the
       // whole subtree and restarts the webserver inside an HMR transaction —
       // tainting it so every later settings write nests. The restart still
-      // cascades to dependent rows (web-runtime re-samples LAN trust, the
-      // connection row re-reads it into the /api fence), and the bundle
+      // cascades to dependent rows (the /api fence accepts the concrete bind IP), and the bundle
       // patch's `host` expression reads the live `lanAccess` service, so a
       // later recomposition converges to the same host.
       const fiber = entry.fiber
       if (fiber?.update === undefined) {
         throw new Error('webserver fiber does not support config updates')
       }
-      fiber.update({ host: desiredHost, port: server.port }, true)
+      if (fiber.config === null || typeof fiber.config !== 'object') throw new Error('webserver resolved config is unavailable')
+      await fiber.update({ ...fiber.config, host: desiredHost }, true)
     }))
     applying = task.catch(() => {})
     void task.finally(() => { pendingCount -= 1 }).catch(() => {})
@@ -750,18 +662,16 @@ export function apply(ctx: Context): void {
   const stateOf = async (): Promise<LanAccessState> => {
     const server = serverOf()
     const enabled = currentEnabled
-    const addresses = enabled ? lanAddresses() : []
-    const primary = enabled ? await primaryLanAddress() : undefined
     return {
-      ready: server !== undefined,
+      ready: server?.port !== undefined,
       enabled,
+      bindHost: currentBindHost ?? null,
+      migrationRequired,
       host: server?.host ?? null,
       port: server?.port ?? null,
-      pending: pendingCount > 0,
-      addresses,
-      url: primary !== undefined && server !== undefined
-        ? `http://${primary}:${server.port}`
-        : null,
+      pending: pendingCount > 0 || (server !== undefined && server.host !== (enabled ? currentBindHost : '127.0.0.1')),
+      addresses: availableAddresses(undefined, temporaryAddresses()),
+      url: enabled && server?.port !== undefined ? server.getOrigin() : null,
     }
   }
 
@@ -786,6 +696,23 @@ export function apply(ctx: Context): void {
       },
     }), 'dsh-lan-access: /lan-access route')
 
+    // Tokenized handoff for a bind move. The client fetches this *before* the
+    // toggle because the rebind cuts off the POST response: the new origin can
+    // then present the process launch token (which is authority-independent)
+    // and mint its own session cookie instead of retrying the dead origin.
+    httpCtx.effect(() => httpCtx.webServer.register({
+      kind: 'exact',
+      path: '/lan-access/handoff',
+      handler: (req, res) => {
+        void handleHandoff(req, res).catch((error: unknown) => {
+          writeJson(res, 500, {
+            ok: false,
+            error: { code: 'internal', message: error instanceof Error ? error.message : String(error) },
+          })
+        })
+      },
+    }), 'dsh-lan-access: /lan-access/handoff route')
+
     // The settings/credentials RPC proxy (mirrors the loopback-pinned /api
     // configuration plane for LAN-served pages; same fence, same envelopes).
     httpCtx.effect(() => httpCtx.webServer.register({
@@ -808,7 +735,7 @@ export function apply(ctx: Context): void {
       path: '/lan-access/diag',
       handler: (req, res) => {
         void (async () => {
-          if (!isTrustedApiRequest(req, trustedHostsOf(loader))) {
+          if (!isTrustedApiRequest(req, trustedHostsOf(loader), (ctx.get('webServer') as LanAccessWebServer | undefined)?.host)) {
             writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'request origin is not trusted' } })
             return
           }
@@ -831,6 +758,54 @@ export function apply(ctx: Context): void {
     align()
   })
 
+  /**
+   * Mint the authenticated URL the page should navigate to after a bind move.
+   * Only the loopback page may ask: it is the machine that can reach the new
+   * concrete address, and the process launch token must not leak to a remote
+   * LAN browser.
+   */
+  async function handleHandoff(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const server = serverOf()
+    if (!isTrustedApiRequest(req, trustedHostsOf(loader), server?.host)) {
+      writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'request origin is not trusted' } })
+      return
+    }
+    if (req.method !== 'GET') {
+      writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+      return
+    }
+    const hostHeader = header(req.headers, 'host')
+    const hostUrl = hostHeader === undefined ? undefined : parseAuthority(hostHeader)
+    if (hostUrl === undefined || !isLoopbackHostname(hostUrl.hostname)) {
+      writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'handoff is only available to the loopback page' } })
+      return
+    }
+    const url = new URL(req.url ?? '/', 'http://dsh.internal')
+    const target = url.searchParams.get('host')
+    if (target === null) {
+      writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'expected ?host=<local IP>' } })
+      return
+    }
+    let selected: string
+    try {
+      selected = selectAddress(target)
+    } catch (error) {
+      writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: error instanceof Error ? error.message : String(error) } })
+      return
+    }
+    if (server === undefined || server.port === undefined) {
+      writeJson(res, 503, { ok: false, error: { code: 'not-ready', message: 'webserver is not ready' } })
+      return
+    }
+    const connection = ctx.get('connection') as LanAccessHostConnection | undefined
+    if (connection === undefined) {
+      writeJson(res, 503, { ok: false, error: { code: 'unavailable', message: 'connection service is absent' } })
+      return
+    }
+    const baseUrl = listenerUrl(selected, server.port, server.protocol === 'https:')
+    writeJson(res, 200, { ok: true, value: { url: connection.authenticatedUrl(baseUrl) } })
+  }
+
   /** One /lan-access request: GET reads state, POST persists and applies. */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
@@ -838,7 +813,7 @@ export function apply(ctx: Context): void {
       writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } })
       return
     }
-    if (!isTrustedApiRequest(req, trustedHostsOf(loader))) {
+    if (!isTrustedApiRequest(req, trustedHostsOf(loader), (ctx.get('webServer') as LanAccessWebServer | undefined)?.host)) {
       writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'request origin is not trusted' } })
       return
     }
@@ -852,13 +827,16 @@ export function apply(ctx: Context): void {
         throw new LanAccessHttpError('bad-request', 'expected {"enabled": boolean}')
       }
       const enabled = (payload as { enabled: boolean }).enabled
-      // Persist in the plugin's own state file. Routing this through the
-      // harness `settings` plane would run a profile-config reload inside an
-      // HMR transaction; restarting the webserver from that context taints the
-      // new server and makes every later settings write fail as a nested
-      // transaction. The plugin-owned file keeps the toggle self-contained.
-      persistEnabled(ctx, enabled)
-      await enqueueApply(enabled)
+      const bindHost = 'bindHost' in payload ? payload.bindHost : currentBindHost
+      if (bindHost !== undefined && typeof bindHost !== 'string') {
+        throw new LanAccessHttpError('bad-request', 'bindHost must be a concrete local IP address')
+      }
+      if (enabled) {
+        try { selectAddress(bindHost ?? '') } catch (error) {
+          throw new LanAccessHttpError('bad-request', error instanceof Error ? error.message : String(error))
+        }
+      }
+      await enqueueApply(enabled, bindHost, true)
       writeJson(res, 200, { ok: true, value: await stateOf() })
       return
     }

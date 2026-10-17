@@ -1,18 +1,18 @@
 # dsh-lan-access
 
-A DeepSeek Harness web plugin that adds a **LAN access** toggle to the DSH
-Settings shell (Settings → General). It replaces the manual `cordis.patch.yml`
-webserver override:
+A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.2.1-alpha.1`** — this plugin is verified runnable against that harness version.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.2.1-rc.2`** (the current release) — peers `^0.2.1-rc.2`.
 
-- **On** — the web GUI binds `0.0.0.0`, so other machines on the same network
-  can open it at `http://<LAN-IP>:3080/?token=…`. `dsh web` prints the full
-  URL (with the per-process `?token=` launch token) for the LAN address when
-  it starts — a fresh LAN browser needs that token in the URL to authenticate.
-  The /api trust fence is updated live, so the browser on a LAN machine works
-  fully (chat, tools, workspace).
-- **Off** — the GUI binds `127.0.0.1` again (loopback only — the safe default).
+- **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
+- **Off** — binds `127.0.0.1` (loopback only).
+- Wildcard addresses such as `0.0.0.0` and `::` are never used. Loopback, scoped IPv6, link-local IPv4/IPv6 (`169.254.x`, `fe80::/10`), and OS-reported temporary/deprecated IPv6 privacy addresses are excluded from the selector, so it lists only usable LAN endpoints; IPv4 addresses come first.
+
+## Migrating saved LAN settings
+
+An older `$DSH_HOME/lan-access.json` containing only `{"enabled": true}` starts on loopback and reports that an address must be selected. The file remains unchanged until you apply a setting. Open the local GUI, select a local IP in Settings → General, and enable LAN access again.
+
+The saved format is now `{"enabled": true, "bindHost": "192.168.1.7"}`. An enabled selection unavailable on the machine fails with an actionable error rather than exposing another interface. To recover after a network change, stop DSH, set `enabled` to `false` in that file, restart locally, and select an available IP.
 
 ## Screenshots
 
@@ -30,12 +30,10 @@ devices can open:
 
 | Half | File | Role |
 | --- | --- | --- |
-| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), the bind controller, and the `lanAccess` bind-host service. The webserver row's composed `host` expression reads that service, so every webserver (re)start — boot, toggle, or a post-boot user-patch re-apply — converges to the persisted setting. A toggle restarts the webserver fiber only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. |
-| Client | `src/client/` | Registers the General-settings row (`settings.general.item`, order 15) with a native checkbox switch, the LAN URLs (primary first, all live NIC addresses shown, copy button), zh/en copy, and restart-tolerant polling. |
+| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind, the bind controller, and the `lanAccess` bind-host service. The webserver row's composed `host` expression reads that service, so every webserver (re)start — boot, toggle, or a post-boot user-patch re-apply — converges to the persisted setting. A toggle restarts the webserver fiber only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. |
+| Client | `src/client/` | Registers the General-settings row (`settings.general.item`, order 15) with a native-styled switch, the concrete IPv4/IPv6 selector, the bound listener URL and copy button, and zh/en copy. A same-origin restart is polled; when the bind moves away from the current origin (which can never reconnect) the row navigates to the tokenized new address automatically, replacing the stuck DSH reconnect loop. |
 
-The route fence accepts loopback or the deployment's trusted authorities, read
-live from the connection row's resolved config — the same boundary the /api
-gateway uses. Cross-site requests are refused.
+The route fence accepts loopback, the listener's concrete bind IP, or the deployment's trusted authorities read live from the connection row's resolved config. Cross-site requests are refused.
 
 ## Install from GitHub
 
@@ -72,39 +70,46 @@ fence all ship inside the plugin.
 
 ## Use
 
-1. Open the GUI, go to **Settings** (sidebar footer) → **General**.
-2. Flip **局域网访问 / LAN access**.
-   - Enabling shows the ONE address other devices can open — the IPv4 of the
-     interface that owns the default route (`http://192.168.x.x:3080`) —
-     with a copy button.
-   - That address must include the browser-session `?token=…` when opened
-     from another machine. `dsh web` prints the full URL (with the token)
-     for both the loopback and the LAN address on startup — copy the LAN one,
-     e.g. `http://192.168.0.101:3080/?token=ICKD2317KYP…`. The token is a
-     per-process launch token that exchanges for a session cookie; a fresh LAN
-     browser cannot authenticate without it.
-   - The web server restarts to rebind; the row waits for it and re-reads the
-     state (a network error mid-restart is not reported as failure).
-   - The plugin also installs a `crypto.randomUUID` polyfill on plain-HTTP
-     LAN origins (that Web API only exists in secure contexts, and the DSH
-     API client mints every RPC id with it — without the polyfill a remote
-     browser fails with "crypto.randomUUID is not a function").
-3. The choice is persisted by the plugin in `$DSH_HOME/lan-access.json`
-   (`~/.dsh/lan-access.json` by default):
+1. Open the local GUI and go to **Settings → General**.
+2. Select one available local IPv4 or IPv6 address and enable **LAN access**. Disable LAN access before changing the selection.
+3. The listener restarts on the selected address. The original loopback page loses that origin, so the row first asks the loopback-only handoff route for a tokenized target URL, then navigates there automatically: the launch token is exchanged for the new authority's session cookie and the app reconnects for real (no "Reconnecting…" loop). If the handoff is unavailable, the row falls back to showing the new address as a link. A fresh browser still needs the launch token printed by DSH; the displayed URL does not include it. HTTPS listeners retain TLS and use HTTPS URLs; IPv6 literals use brackets.
+4. To return to loopback, disable LAN access and open the local address. Disabling from another machine disconnects it.
 
-   ```json
-   {
-     "enabled": true
-   }
-   ```
+The selected address is retained when LAN access is disabled. The plugin also supplies a `crypto.randomUUID` polyfill for plain-HTTP LAN pages. The bind controller preserves the resolved listener's port, TLS and compression settings during a toggle. The bundle patch restates the shipped Web defaults because a patch replaces the complete webserver config; deployments that customize these values must restate their complete listener config in a later patch layer.
+
+## Limitations
+
+- **Disabling from a remote machine cannot reconnect that page.** The listener
+  returns to `127.0.0.1`, which only exists on the server machine, so the
+  remote tab keeps retrying a dead origin. Re-enable from the server machine
+  (or the loopback page); the row states this when it applies.
+- **The automatic handoff is loopback-only.** The process launch token is
+  minted into the target URL only for a loopback page, so it never leaks to a
+  remote LAN browser. A bind change started from a non-loopback page (rare —
+  the selector is disabled while enabled) falls back to the plain address
+  link, and you must supply the launch token printed by `dsh web`.
+- **A fresh browser on the new origin needs the launch token.** The URL shown
+  in the row omits `?token=`, by design. The automatic handoff carries it only
+  for the page that performed the switch.
+- **One concrete address, never a wildcard.** The listener binds exactly one
+  selected IPv4/IPv6 address; `0.0.0.0`, `::`, link-local, and OS-temporary
+  IPv6 addresses are never offered. Change the selection by disabling first.
+- **Other tabs on the old origin do not follow.** Only the page that toggles
+  navigates to the new origin. Any other tab still open on the old address
+  keeps retrying until it is refreshed at the new address or closed.
+- **A saved address that disappears fails visibly.** If the machine loses the
+  selected interface (network change, VPN drop, IPv6 privacy rotation), startup
+  refuses the bind instead of falling back to another interface. Set
+  `"enabled": false` in `$DSH_HOME/lan-access.json`, restart locally, and
+  reselect an available address.
 
 ## Upgrading from 0.1.x
 
-Version 0.3.0 targets DeepSeek Harness `v0.2.1-alpha.1` (peers
-`^0.2.1-alpha.1`). The harness now gates each bundle by its declared DSH peer
-range, so this release is skipped on `0.1.x` harnesses — install the plugin
+Version 0.4.0 targets DeepSeek Harness `v0.2.1-rc.2` (peers
+`^0.2.1-rc.2`). The harness now gates each bundle by its declared DSH peer
+range, so this release is skipped on older harnesses — install the plugin
 version that matches the harness you run (0.2.0 was the `v0.1.7-rc.2` line).
-On `v0.2.1+`, upgrade in place:
+On `v0.2.1-rc.2+`, upgrade in place:
 
 A full upgrade needs both halves (host + client) and a `dsh web` restart. The
 host half now owns its persistence, so the harness settings namespace is no
@@ -141,20 +146,22 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.2.1-alpha.1)
+### Harness compatibility (v0.2.1-rc.2)
 
-`v0.2.1-alpha.1` added a plugin admission gate: before a profile imports a
+The `0.2.1` line added a plugin admission gate: before a profile imports a
 bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
 `@deepseek-ai/dsh-*` against the single runtime version and skips the bundle
 when any declared range does not match (prereleases participate in range
 matching). A plugin that declares only the previous harness line is therefore
 silently dropped at startup with a `skipping profile bundle` line. This
 release targets the current runtime line — every DSH peer is
-`^0.2.1-alpha.1` — so the bundle is admitted again. The host and client
-service contracts it consumes (`webServer`, `settings`, `credentials`,
-`loader`, `connection`, `slots`, `locale`, and the
-`settings.general.item` slot) are unchanged in this version, so this port is
-a peer-range/version bump, not a rewrite. Rebuild `lib/` after upgrading.
+`^0.2.1-rc.2` — so the bundle is admitted. The concrete-IP bind also calls
+`webServer.getOrigin()`, which first appears in `0.2.1-alpha.3`; the peer
+range deliberately excludes the earlier alphas where that method is absent.
+The host and client contracts it consumes (`webServer`, `settings`,
+`credentials`, `loader`, `connection`, `slots`, `locale`, and the
+`settings.general.item` slot) are current for this release. Rebuild `lib/`
+after upgrading.
 
 ### Harness API changes this plugin tracks
 
@@ -224,10 +231,12 @@ This copies `patches/dsh-better-sidebar.patch` into the profile's
 ## Security notes
 
 - Default is **off** (loopback). The DSH launcher itself refuses
-  `--host 0.0.0.0` for the same reason: binding all interfaces exposes the
-  agent's tools to the network. Only enable it on a trusted network.
+  `--host 0.0.0.0` for the same reason: the listener exposes the agent's tools to the selected network. Only enable it on a trusted network.
 - The toggle is only reachable through the fenced route, and disabling from a
   remote machine cuts that machine off (expected — re-enable locally).
+- `/lan-access/handoff` returns the process launch token, so it refuses every
+  non-loopback Host header: a remote LAN page never receives the token and
+  cannot mint a cookie for another authority.
 - The bind survives plugin reloads and patch re-applies; a full process
   restart re-applies the persisted value at boot.
 
@@ -236,6 +245,7 @@ This copies `patches/dsh-better-sidebar.patch` into the profile's
 ```sh
 pnpm build        # tsdown: lib/index.js (host) + lib/client.js (browser bundle)
 pnpm typecheck    # tsc --noEmit
+pnpm test         # after build: address validation and controller regressions
 ```
 
 The client bundle is a `__ModuleLoader__.load` closure-factory artifact (same
