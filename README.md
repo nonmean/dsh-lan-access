@@ -2,7 +2,7 @@
 
 A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.2.2-rc.3`** (the current release) — peers `^0.2.1-rc.2`, which also admit the `0.2.2` line.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.2.3-alpha.2`** (the current release) — peers `^0.2.1-rc.2`, whose prerelease-aware matching also admits the `0.2.2` and `0.2.3` lines.
 
 - **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
 - **Off** — binds `127.0.0.1` (loopback only).
@@ -105,12 +105,12 @@ The selected address is retained when LAN access is disabled. The plugin also su
 
 ## Upgrading from 0.1.x
 
-Version 0.4.0 runs on DeepSeek Harness `v0.2.2-rc.3` (peers
-`^0.2.1-rc.2`, admitted on both the `0.2.1` and `0.2.2` lines). The harness
+Version 0.4.0 runs on DeepSeek Harness `v0.2.3-alpha.2` (peers
+`^0.2.1-rc.2`, admitted on the `0.2.1` through `0.2.3` lines). The harness
 now gates each bundle by its declared DSH peer range, so this release is
 skipped on older harnesses — install the plugin version that matches the
-harness you run (0.2.0 was the `v0.1.7-rc.2` line). On the `0.2.1`/`0.2.2`
-lines, upgrade in place:
+harness you run (0.2.0 was the `v0.1.7-rc.2` line). On the `0.2.1` through
+`0.2.3` lines, upgrade in place:
 
 A full upgrade needs both halves (host + client) and a `dsh web` restart. The
 host half now owns its persistence, so the harness settings namespace is no
@@ -147,7 +147,7 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.2.2-rc.3)
+### Harness compatibility (v0.2.3-alpha.2)
 
 The `0.2.1` line added a plugin admission gate: before a profile imports a
 bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
@@ -155,9 +155,9 @@ bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
 when any declared range does not match (prereleases participate in range
 matching). A plugin that declares only the previous harness line is therefore
 silently dropped at startup with a `skipping profile bundle` line. This
-release runs on the current `v0.2.2-rc.3` runtime: every DSH peer is
-`^0.2.1-rc.2`, and prerelease matching admits the `0.2.2` line, so the
-bundle is admitted on both the `0.2.1` and `0.2.2` lines. The concrete-IP
+release runs on the current `v0.2.3-alpha.2` runtime: every DSH peer is
+`^0.2.1-rc.2`, and prerelease matching admits the `0.2.2` and `0.2.3` lines,
+so the bundle is admitted on the `0.2.1` through `0.2.3` lines. The concrete-IP
 bind also calls `webServer.getOrigin()`, which first appears in
 `0.2.1-alpha.3`; the peer range deliberately excludes the earlier alphas
 where that method is absent.
