@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +8,7 @@ import { test } from 'node:test'
 import { apply } from '../lib/index.js'
 import { availableAddresses } from '../src/bind-address.ts'
 
-function mount(saved) {
+function mount(saved, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'lan-controller-'))
   const file = join(root, 'lan-access.json')
   if (saved !== undefined) writeFileSync(file, JSON.stringify(saved))
@@ -21,22 +22,29 @@ function mount(saved) {
     register: route => { routes.set(route.path, route.handler); return () => routes.delete(route.path) },
   }
   const connection = { authenticatedUrl: base => `${base}?token=test-token` }
+  const updates = []
   const entry = {
     id: 'webserver', options: { name: '@deepseek-ai/dsh-host-webserver' },
-    fiber: { config: initialConfig, update: (config, noSave) => {
+    fiber: { state: 2, config: initialConfig, update: async (config, noSave) => {
       assert.equal(noSave, true)
       entry.fiber.config = config
       server.host = config.host
+      updates.push({ config, store: options.hmr?.executing.getStore() })
     } },
   }
+  const effects = []
   const ctx = {
     loader: { entries: () => [entry] },
-    logger: { warn: message => warnings.push(message) },
-    get: name => name === 'dshHomePath' ? (...parts) => join(root, ...parts) : name === 'webServer' ? server : name === 'connection' ? connection : undefined,
+    logger: { warn: (...args) => warnings.push(args.map(value => String(value)).join(' ')) },
+    get: name => name === 'dshHomePath' ? (...parts) => join(root, ...parts) : name === 'webServer' ? server : name === 'connection' ? connection : name === 'hmr' ? options.hmr : undefined,
     provide: (name, value) => { if (name === 'lanAccess') bindService = value },
+    effect: setup => { const dispose = setup(); effects.push(dispose); return dispose },
     inject: (deps, callback) => callback({ webServer: server, effect: setup => setup() }),
   }
-  try { apply(ctx) } catch (error) { rmSync(root, { recursive: true }); throw error }
+  try {
+    if (options.mountIn === undefined) apply(ctx)
+    else options.mountIn.run(true, () => apply(ctx))
+  } catch (error) { rmSync(root, { recursive: true }); throw error }
   async function request(method, body = undefined, headers = {}, path = '/lan-access') {
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
     Object.assign(req, { method, url: path, headers: { host: '127.0.0.1:3080', ...headers } })
@@ -45,7 +53,15 @@ function mount(saved) {
       routes.get(path.split('?')[0])(req, res)
     })
   }
-  return { file, warnings, request, server, entry, host: () => bindService.host, dispose: () => rmSync(root, { recursive: true }) }
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve))
+  }
+  return {
+    file, warnings, request, server, entry, updates, flush,
+    host: () => bindService.host,
+    unmount: async () => { while (effects.length > 0) await effects.pop()?.() },
+    dispose: () => rmSync(root, { recursive: true }),
+  }
 }
 
 test('legacy enabled settings boot loopback with a migration notice and leave the file intact', async () => {
@@ -123,7 +139,101 @@ test('missing settings start disabled without creating a file', async () => {
   } finally { app.dispose() }
 })
 
-test('enabled saved addresses unavailable on the machine fail visibly', () => {
-  assert.throws(() => mount({ enabled: true, bindHost: '0.0.0.0' }), /not a selectable local interface address/)
-  assert.throws(() => mount({ enabled: true, bindHost: '192.0.2.254' }), /not a selectable local interface address/)
+test('an unavailable saved address boots loopback and can be reselected', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  // Activation must not fail just because DHCP or a removed adapter changed
+  // the interface list: the plugin has to stay mounted so the row can ask for
+  // a current address.
+  const app = mount({ enabled: true, bindHost: '192.0.2.254' })
+  try {
+    await app.flush()
+    assert.equal(app.host(), '127.0.0.1')
+    assert.equal(app.server.host, '127.0.0.1')
+    const state = await app.request('GET')
+    assert.equal(state.value.enabled, false)
+    assert.equal(state.value.migrationRequired, true)
+    assert.equal(state.value.bindHost, '192.0.2.254')
+    assert.ok(app.warnings.some(message => String(message).includes('192.0.2.254')))
+    // The saved setting is preserved until the user chooses a current address.
+    assert.deepEqual(JSON.parse(readFileSync(app.file, 'utf8')), { enabled: true, bindHost: '192.0.2.254' })
+    const enabled = await app.request('POST', { enabled: true, bindHost })
+    assert.equal(enabled.status, 200)
+    await app.flush()
+    assert.equal(app.server.host, bindHost)
+    assert.deepEqual(JSON.parse(readFileSync(app.file, 'utf8')), { enabled: true, bindHost })
+    assert.equal((await app.request('GET')).value.migrationRequired, false)
+  } finally { app.dispose() }
+})
+
+test('a saved wildcard bind also stays mountable and requires reselection', async () => {
+  const app = mount({ enabled: true, bindHost: '0.0.0.0' })
+  try {
+    const state = await app.request('GET')
+    assert.equal(state.value.enabled, false)
+    assert.equal(state.value.migrationRequired, true)
+  } finally { app.dispose() }
+})
+test('persisted enabled state binds the webserver after mount', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  const app = mount({ enabled: true, bindHost })
+  try {
+    await app.flush()
+    assert.equal(app.server.host, bindHost)
+    assert.equal(app.host(), bindHost)
+    // Only the host changes; TLS and compression from the resolved config survive.
+    assert.deepEqual(app.entry.fiber.config.tls, { certFile: 'cert.pem', keyFile: 'key.pem' })
+    assert.equal(app.entry.fiber.config.compression, 'gzip')
+  } finally { app.dispose() }
+})
+
+test('a bind restart during mount inside an HMR transaction starts a clean listener context', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  const executing = new AsyncLocalStorage()
+  const app = mount({ enabled: true, bindHost }, { hmr: { executing }, mountIn: executing })
+  try {
+    await app.flush()
+    assert.equal(app.server.host, bindHost)
+    assert.ok(app.updates.length > 0)
+    // The old AsyncResource approach captured the mounting transaction: the
+    // listener inherited its store and every later request nested.
+    assert.deepEqual(app.updates.map(update => update.store), app.updates.map(() => undefined))
+  } finally { app.dispose() }
+})
+
+test('a toggle inside an HMR transaction also restarts with a clean context', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  const executing = new AsyncLocalStorage()
+  const app = mount({ enabled: false }, { hmr: { executing } })
+  try {
+    const result = await executing.run(true, () => app.request('POST', { enabled: true, bindHost }))
+    assert.equal(result.status, 200)
+    await app.flush()
+    assert.equal(app.server.host, bindHost)
+    assert.equal(app.updates.at(-1).store, undefined)
+  } finally { app.dispose() }
+})
+
+test('removing the plugin restores loopback and keeps the saved setting', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  const app = mount({ enabled: true, bindHost })
+  try {
+    await app.flush()
+    assert.equal(app.server.host, bindHost)
+    await app.unmount()
+    await app.flush()
+    assert.equal(app.server.host, '127.0.0.1')
+    assert.deepEqual(JSON.parse(readFileSync(app.file, 'utf8')), { enabled: true, bindHost })
+  } finally { app.dispose() }
+})
+
+test('the bundle patch never overrides the webserver row', () => {
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  assert.match(patch, /id: lan-access/)
+  assert.ok(!/^\s*-\s*id:\s*webserver\b/m.test(patch), 'an override restarts the listener inside the enable/disable transaction')
+  assert.ok(!/host:\s*!!js/.test(patch), 'the host must not be composed from the plugin service')
 })

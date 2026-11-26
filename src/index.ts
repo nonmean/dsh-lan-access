@@ -1,5 +1,4 @@
 /** LAN-access controller with a persisted, explicitly selected local bind address. */
-import { AsyncResource } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -82,6 +81,8 @@ export interface LanAccessLoaderEntry {
   options: { name: string; config?: unknown }
   /** The entry's live fiber; its config is the post-interpolation resolved value. */
   fiber?: {
+    /** Lifecycle state (Cordis FiberState); ACTIVE is 2 at runtime. */
+    state?: number
     config?: unknown
     /** Restart this fiber with new config; `noSave` suppresses a tree write-back. */
     update?(config: unknown, noSave?: boolean): void | Promise<void>
@@ -110,11 +111,10 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /**
- * The bind-host source service: the webserver row's composed config carries
- * `host: !!js ctx.get('lanAccess')?.host ?? '127.0.0.1'`, so EVERY webserver
- * fiber (re)start — the initial boot, a toggle-triggered restart, and the
- * post-boot user-patch re-apply alike — evaluates the CURRENT persisted
- * setting instead of a literal that a later patch layer can clobber.
+ * The bind-host source service: a read-only snapshot of the setting the bind
+ * controller converges to. It no longer appears in the webserver row's config;
+ * it remains available to diagnostics and to profile patches that want to
+ * mirror the current target.
  */
 export interface LanAccessBindService {
   /** The host the webserver should bind, from the persisted setting. */
@@ -551,6 +551,56 @@ async function handleRpc(
 }
 
 
+/** The HMR service face used to leave a transaction's async context. */
+interface LanAccessHmrService {
+  /**
+   * The transaction context owned by @deepseek-ai/dsh-hmr (a TypeScript-private
+   * field, present at runtime). `exit` runs work with the transaction's
+   * AsyncLocalStorage store cleared, so an async resource created there does not
+   * inherit it.
+   */
+  executing?: { exit<T>(operation: () => T): T }
+}
+
+/** Cordis FiberState.ACTIVE; the enum is compile-time only, so the runtime value is restated. */
+const FIBER_ACTIVE = 2
+
+/** Module-load generation key, global so a replaced module keeps counting. */
+const MOUNT_GENERATION_KEY = '__dshLanAccessMountGeneration'
+
+/** Advance and return the mount generation. */
+function nextMountGeneration(): number {
+  const globals = globalThis as Record<string, unknown>
+  const next = (typeof globals[MOUNT_GENERATION_KEY] === 'number' ? globals[MOUNT_GENERATION_KEY] as number : 0) + 1
+  globals[MOUNT_GENERATION_KEY] = next
+  return next
+}
+
+/** The latest mount generation (a newer mount owns the bind). */
+function currentMountGeneration(): number {
+  const value = (globalThis as Record<string, unknown>)[MOUNT_GENERATION_KEY]
+  return typeof value === 'number' ? value : 0
+}
+
+/**
+ * Run one operation outside an active HMR transaction's async context.
+ *
+ * Starting the webserver inside `hmr.runExclusive` makes its listener inherit
+ * the transaction's store: every later request would then reject its own
+ * `hmr.runExclusive` (settings writes, Plugin Manager toggles) as a nested
+ * transaction. HMR keeps that store private, but its `exit` is the supported
+ * AsyncLocalStorage way to run work without it.
+ * @param ctx - host context (may or may not have HMR mounted).
+ * @param operation - work that must not inherit the transaction context.
+ * @returns the operation result.
+ */
+function outsideHmrTransaction<T>(ctx: Context, operation: () => T): T {
+  const hmr = ctx.get('hmr') as LanAccessHmrService | undefined
+  const executing = hmr?.executing
+  if (executing === undefined || typeof executing.exit !== 'function') return operation()
+  return executing.exit(operation)
+}
+
 /**
  * Mount the LAN-access controller.
  * @param ctx - host context (loader injected).
@@ -563,17 +613,31 @@ export function apply(ctx: Context): void {
   let migrationRequired = saved.enabled && saved.bindHost === undefined
   let currentEnabled = saved.enabled && !migrationRequired
   let currentBindHost = saved.bindHost
-  if (currentEnabled) currentBindHost = selectAddress(currentBindHost!)
-  if (migrationRequired) ctx.logger.warn('LAN access needs an explicit local IP; serving loopback until an address is selected in Settings → General')
-  // The live bind-host source for the webserver row's `host` expression
-  // (`!!js ctx.get('lanAccess')?.host ?? '127.0.0.1'`, composed by this
-  // plugin's bundle patch). Provided by this fiber, which depends only on the
-  // loader, so it survives every webserver restart.
-  //
-  // It is a stable snapshot advanced only by `enqueueApply`: a profile-config
-  // reload must recompose the SAME host so the webserver is never restarted
-  // inside an HMR transaction (which would bake that transaction's async
-  // context into the new server and make every later settings write nest).
+  if (currentEnabled) {
+    try {
+      currentBindHost = selectAddress(currentBindHost!)
+    } catch {
+      // A saved interface address can disappear between launches (DHCP, a
+      // removed adapter, a different network). Failing activation here makes
+      // the plugin impossible to enable from the GUI; keep it mounted on
+      // loopback instead and let the Settings row ask for a current address.
+      migrationRequired = true
+      currentEnabled = false
+    }
+  }
+  if (migrationRequired) {
+    ctx.logger.warn(saved.bindHost === undefined
+      ? 'LAN access needs an explicit local IP; serving loopback until an address is selected in Settings → General'
+      : 'LAN access saved address "%s" is not available on this machine; serving loopback until a new address is selected in Settings → General', saved.bindHost)
+  }
+  // The live bind-host source, for diagnostics and patches that want the
+  // current target. It is a stable snapshot advanced only by `enqueueApply`,
+  // and it deliberately does NOT drive the webserver row's config: a patch
+  // override would restart the listener inside the HMR transaction that
+  // enables/disables this bundle, and the new listener would inherit that
+  // transaction's async context (every later settings write or plugin toggle
+  // would then reject as nested). The plugin restarts the fiber itself instead,
+  // outside the transaction context.
   ctx.provide('lanAccess', {
     get host(): LanAccessHost {
       return currentEnabled ? currentBindHost! : '127.0.0.1'
@@ -591,12 +655,12 @@ export function apply(ctx: Context): void {
   // fulfilled so one failure cannot strand later writes.
   let applying: Promise<void> = Promise.resolve()
   let pendingCount = 0
-  // A clean async context captured at mount. A settings write runs the profile
-  // reload inside an HMR transaction; a webserver restarted from within that
-  // transaction inherits its context, and every later settings write would
-  // then be rejected as nested. Running the bind convergence in this scope
-  // keeps the restarted webserver on a clean context.
-  const applyScope = new AsyncResource('dsh-lan-access:apply')
+  // This mount's generation: an HMR replacement mounts a newer instance while
+  // the old fiber disposes, and only the latest one may restore/own the bind.
+  const generation = nextMountGeneration()
+  // Set during disposal so queued bind work from a stopped mount cannot win
+  // against the loopback restore.
+  let stopped = false
 
   const serverOf = (): LanAccessWebServer | undefined =>
     ctx.get('webServer') as LanAccessWebServer | undefined
@@ -616,7 +680,8 @@ export function apply(ctx: Context): void {
   /** Queue one bind convergence; no-ops when the webserver already binds the desired host. */
   const enqueueApply = (enabled: boolean, bindHost = currentBindHost, persist = false): Promise<void> => {
     pendingCount += 1
-    const task = applying.then(() => applyScope.runInAsyncScope(async () => {
+    const task = applying.then(() => outsideHmrTransaction(ctx, async () => {
+      if (stopped) return
       const server = serverOf()
       const selected = enabled ? selectAddress(bindHost ?? '') : bindHost
       const desiredHost = enabled ? selected! : '127.0.0.1'
@@ -636,11 +701,9 @@ export function apply(ctx: Context): void {
       // the fiber's own `update(config, true)` (the loader's no-save restart
       // path) rather than `loader.update`: the latter persists the composed
       // tree back to cordis.yml, whose Include watcher then hot-reloads the
-      // whole subtree and restarts the webserver inside an HMR transaction —
-      // tainting it so every later settings write nests. The restart still
-      // cascades to dependent rows (the /api fence accepts the concrete bind IP), and the bundle
-      // patch's `host` expression reads the live `lanAccess` service, so a
-      // later recomposition converges to the same host.
+      // whole subtree. The update runs outside any HMR transaction context
+      // (see `outsideHmrTransaction`) so the listener it creates does not
+      // inherit that context.
       const fiber = entry.fiber
       if (fiber?.update === undefined) {
         throw new Error('webserver fiber does not support config updates')
@@ -842,4 +905,30 @@ export function apply(ctx: Context): void {
     }
     writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
   }
+
+  // Removing this plugin must restore the loopback bind: the bundle patch does
+  // not override the webserver row (an override would restart the listener
+  // inside the very HMR transaction that enables/disables the bundle, and the
+  // new listener would inherit that transaction's async context). The restore
+  // waits for the Loader update disposing this fiber to finish, and a newer
+  // mount (HMR replacement) cancels it.
+  ctx.effect(() => () => {
+    stopped = true
+    if (!currentEnabled) return
+    const server = serverOf()
+    const entry = webserverEntry()
+    const logger = ctx.logger
+    const mount = generation
+    const restore = (): void => {
+      if (currentMountGeneration() !== mount) return
+      if (server?.host === '127.0.0.1') return
+      const fiber = entry?.fiber
+      if (fiber === undefined || fiber.state !== FIBER_ACTIVE || fiber.update === undefined) return
+      if (fiber.config === null || typeof fiber.config !== 'object') return
+      void Promise.resolve(fiber.update({ ...fiber.config, host: '127.0.0.1' }, true)).catch((error: unknown) => {
+        logger.warn('[dsh-lan-access] restore: %s', error instanceof Error ? error.message : String(error))
+      })
+    }
+    outsideHmrTransaction(ctx, () => { setImmediate(restore) })
+  }, 'dsh-lan-access: restore loopback on removal')
 }

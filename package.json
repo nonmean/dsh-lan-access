@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-access",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DSH web plugin: select one concrete local IP for LAN access or bind loopback",
   "type": "module",
   "license": "MIT",

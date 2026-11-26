@@ -12,7 +12,7 @@ A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN
 
 An older `$DSH_HOME/lan-access.json` containing only `{"enabled": true}` starts on loopback and reports that an address must be selected. The file remains unchanged until you apply a setting. Open the local GUI, select a local IP in Settings → General, and enable LAN access again.
 
-The saved format is now `{"enabled": true, "bindHost": "192.168.1.7"}`. An enabled selection unavailable on the machine fails with an actionable error rather than exposing another interface. To recover after a network change, stop DSH, set `enabled` to `false` in that file, restart locally, and select an available IP.
+The saved format is `{"enabled": true, "bindHost": "192.168.1.7"}`. If that address is no longer assigned to the machine (DHCP moved it, an adapter was removed, or you changed networks), the plugin still enables on loopback and reports that the saved address needs a new choice. The file and the saved address stay unchanged until you select an available address and apply; the listener never silently exposes a different interface. This recovery needs no manual file edit.
 
 ## Screenshots
 
@@ -30,10 +30,38 @@ devices can open:
 
 | Half | File | Role |
 | --- | --- | --- |
-| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind, the bind controller, and the `lanAccess` bind-host service. The webserver row's composed `host` expression reads that service, so every webserver (re)start — boot, toggle, or a post-boot user-patch re-apply — converges to the persisted setting. A toggle restarts the webserver fiber only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. |
+| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind, the bind controller, and the `lanAccess` bind-host snapshot. The plugin restarts the webserver fiber itself only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. The bundle patch does not override the webserver row, and the restart runs outside any HMR transaction's async context — see [HMR-safe bind changes](#hmr-safe-bind-changes). |
 | Client | `src/client/` | Registers the General-settings row (`settings.general.item`, order 15) with a native-styled switch, the concrete IPv4/IPv6 selector, the bound listener URL and copy button, and zh/en copy. A same-origin restart is polled; when the bind moves away from the current origin (which can never reconnect) the row navigates to the tokenized new address automatically, replacing the stuck DSH reconnect loop. |
 
 The route fence accepts loopback, the listener's concrete bind IP, or the deployment's trusted authorities read live from the connection row's resolved config. Cross-site requests are refused.
+
+### HMR-safe bind changes
+
+Enabling or disabling this bundle runs inside an `hmr.runExclusive` transaction
+that recomposes the profile. A webserver started (or restarted) in that
+transaction inherits the transaction's `AsyncLocalStorage` context, so every
+later request handled by that listener carries it too. The next settings write
+or Plugin Manager toggle would then call `hmr.runExclusive` from inside the
+captured transaction and fail with **“HMR transactions cannot be nested”** —
+leaving the plugin impossible to enable or disable from the GUI.
+
+The plugin avoids that in two ways:
+
+- The bundle patch inserts only its own row. It deliberately does **not**
+  override the webserver row's `host`: such an override would make the Loader
+  restart the listener inside the enable/disable transaction before the plugin
+  could intervene.
+- The plugin performs its own bind restart with `fiber.update(config, noSave)`
+  wrapped in `hmr.executing.exit(...)`, which runs the update with the HMR
+  transaction context cleared. The listener is therefore created with a clean
+  async context. Removing the plugin schedules a loopback restore after the
+  disposing Loader update finishes, unless a newer mount (HMR replacement) has
+  taken over.
+
+`executing` is a runtime member of the HMR service (TypeScript-private in
+`@deepseek-ai/dsh-hmr`). The plugin feature-detects it and falls back to a plain
+update when a harness build does not expose it; on those builds a
+profile-recomposition still uses the Loader's own restart path.
 
 ## Install from GitHub
 
@@ -53,9 +81,11 @@ dsh web
 ```
 
 The install appends `dsh-lan-access` to `dsh.profile.bundles`; its
-`dsh.bundle.patch` inserts the host row and overrides the webserver row's
-`host` with the `lanAccess` service expression. The client half is picked up
-by the client-modules scanner automatically. **No harness change is required
+`dsh.bundle.patch` inserts the host row and nothing else. The plugin binds the
+webserver from its own apply/controller instead of patching the webserver row,
+so enabling and disabling the bundle never restarts the listener inside an HMR
+transaction (see [HMR-safe bind changes](#hmr-safe-bind-changes)). The client
+half is picked up by the client-modules scanner automatically. **No harness change is required
 for the core feature** — the toggle, the LAN bind, and the live /api trust
 fence all ship inside the plugin.
 
@@ -75,7 +105,7 @@ fence all ship inside the plugin.
 3. The listener restarts on the selected address. The original loopback page loses that origin, so the row first asks the loopback-only handoff route for a tokenized target URL, then navigates there automatically: the launch token is exchanged for the new authority's session cookie and the app reconnects for real (no "Reconnecting…" loop). If the handoff is unavailable, the row falls back to showing the new address as a link. A fresh browser still needs the launch token printed by DSH; the displayed URL does not include it. HTTPS listeners retain TLS and use HTTPS URLs; IPv6 literals use brackets.
 4. To return to loopback, disable LAN access and open the local address. Disabling from another machine disconnects it.
 
-The selected address is retained when LAN access is disabled. The plugin also supplies a `crypto.randomUUID` polyfill for plain-HTTP LAN pages. The bind controller preserves the resolved listener's port, TLS and compression settings during a toggle. The bundle patch restates the shipped Web defaults because a patch replaces the complete webserver config; deployments that customize these values must restate their complete listener config in a later patch layer.
+The selected address is retained when LAN access is disabled. If the saved address is no longer on this machine (DHCP moved it, an adapter was removed), the plugin still enables on loopback and the row asks for a current address; the saved setting is kept until you choose one. The plugin also supplies a `crypto.randomUUID` polyfill for plain-HTTP LAN pages. The bind controller preserves the resolved listener's port, TLS and compression settings during a toggle: it copies the live fiber config and changes only `host`, so custom listener settings from later patch layers stay intact.
 
 ## Limitations
 
@@ -105,7 +135,7 @@ The selected address is retained when LAN access is disabled. The plugin also su
 
 ## Upgrading from 0.1.x
 
-Version 0.4.0 runs on DeepSeek Harness `v0.2.3-alpha.2` (peers
+Version 0.4.1 runs on DeepSeek Harness `v0.2.3-alpha.2` (peers
 `^0.2.1-rc.2`, admitted on the `0.2.1` through `0.2.3` lines). The harness
 now gates each bundle by its declared DSH peer range, so this release is
 skipped on older harnesses — install the plugin version that matches the
@@ -180,7 +210,13 @@ profile-backed Config forms in `v0.1.7-alpha.1`:
   that plane would restart the server inside the transaction and taint its
   async context. The plugin therefore persists its own flag
   (`$DSH_HOME/lan-access.json`) and restarts the web server fiber directly
-  (`fiber.update(config, true)`), staying off the harness settings plane.
+  (`fiber.update(config, true)`), outside the transaction context, staying off
+  the harness settings plane.
+- `@deepseek-ai/dsh-hmr` keeps its transaction context private. The plugin
+  reads the runtime `executing` member and calls its `AsyncLocalStorage.exit`
+  around the bind restart; the HMR README's contract (configuration watchers
+  start outside the active transaction so later notifications can enter the
+  queue) is the same requirement applied to a listener restart.
 
 Earlier, the harness evolved the settings/connection APIs between
 `0.1.0-rc.5` and `0.1.5-alpha.1`; the plugin was updated accordingly:
