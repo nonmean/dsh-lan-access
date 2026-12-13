@@ -14,6 +14,10 @@ function mount(saved, options = {}) {
   if (saved !== undefined) writeFileSync(file, JSON.stringify(saved))
   const routes = new Map()
   const warnings = []
+  const listeners = new Map()
+  // The launch-token capture outlives the module (HMR replacement), so drop it
+  // before each mount to keep the tests independent.
+  delete globalThis.__dshLanAccessLaunchToken
   let bindService
   const initialConfig = { host: '127.0.0.1', port: 3080, tls: { certFile: 'cert.pem', keyFile: 'key.pem' }, compression: 'gzip', compressionLevel: 1, compressionThresholdBytes: 1024 }
   const server = {
@@ -21,7 +25,6 @@ function mount(saved, options = {}) {
     getOrigin: () => `https://${server.host.includes(':') ? `[${server.host}]` : server.host}:3080`,
     register: route => { routes.set(route.path, route.handler); return () => routes.delete(route.path) },
   }
-  const connection = { authenticatedUrl: base => `${base}?token=test-token` }
   const updates = []
   const entry = {
     id: 'webserver', options: { name: '@deepseek-ai/dsh-host-webserver' },
@@ -36,10 +39,11 @@ function mount(saved, options = {}) {
   const ctx = {
     loader: { entries: () => [entry] },
     logger: { warn: (...args) => warnings.push(args.map(value => String(value)).join(' ')) },
-    get: name => name === 'dshHomePath' ? (...parts) => join(root, ...parts) : name === 'webServer' ? server : name === 'connection' ? connection : name === 'hmr' ? options.hmr : undefined,
+    get: name => name === 'dshHomePath' ? (...parts) => join(root, ...parts) : name === 'webServer' ? server : name === 'hmr' ? options.hmr : undefined,
     provide: (name, value) => { if (name === 'lanAccess') bindService = value },
     effect: setup => { const dispose = setup(); effects.push(dispose); return dispose },
     inject: (deps, callback) => callback({ webServer: server, effect: setup => setup() }),
+    on: (name, listener) => { listeners.set(name, listener); return () => { listeners.delete(name) } },
   }
   try {
     if (options.mountIn === undefined) apply(ctx)
@@ -59,6 +63,8 @@ function mount(saved, options = {}) {
   return {
     file, warnings, request, server, entry, updates, flush,
     host: () => bindService.host,
+    /** Emit the token provider's entry-URL advertisement, as WebApp does at readiness. */
+    announce: entries => { listeners.get('webserver/entry-url')?.('http://127.0.0.1:3080/', entries) },
     unmount: async () => { while (effects.length > 0) await effects.pop()?.() },
     dispose: () => rmSync(root, { recursive: true }),
   }
@@ -115,9 +121,14 @@ test('mints a loopback-only tokenized handoff URL for the selected bind', async 
   const app = mount({ enabled: false })
   try {
     const authority = bindHost.includes(':') ? `[${bindHost}]:3080` : `${bindHost}:3080`
+    // Until the token provider advertises its entry URL, there is no
+    // process-scoped credential to hand to the new authority.
+    assert.equal((await app.request('GET', undefined, {}, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)).status, 503)
+    app.announce([{ label: 'dsh web', url: 'http://127.0.0.1:3080/?token=test-token', open: true }])
+    await app.flush()
     const handoff = await app.request('GET', undefined, {}, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)
     assert.equal(handoff.status, 200)
-    assert.equal(handoff.value.url, `https://${authority}?token=test-token`)
+    assert.equal(handoff.value.url, `https://${authority}/?token=test-token`)
     // A remote LAN page must not receive the process launch token.
     const remote = await app.request('GET', undefined, { host: authority }, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)
     assert.equal(remote.status, 403)
@@ -126,6 +137,24 @@ test('mints a loopback-only tokenized handoff URL for the selected bind', async 
     assert.equal((await app.request('GET', undefined, {}, '/lan-access/handoff')).status, 400)
     // The minted URL is never part of the ordinary GET state.
     assert.equal((await app.request('GET')).value.handoffUrl, undefined)
+  } finally { app.dispose() }
+})
+
+test('only an advertised tokenized entry yields a handoff URL', async t => {
+  const bindHost = availableAddresses()[0]
+  if (bindHost === undefined) return t.skip('no non-loopback interface')
+  const app = mount({ enabled: false })
+  try {
+    // Untokenized and unparsable entries cannot authenticate the new authority.
+    app.announce([{ label: 'plain', url: 'http://127.0.0.1:3080/', open: true }, { label: 'broken', url: 'not a url' }])
+    await app.flush()
+    const unavailable = `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`
+    assert.equal((await app.request('GET', undefined, {}, unavailable)).status, 503)
+    app.announce([{ label: 'dsh web', url: 'http://127.0.0.1:3080/?token=t0k3n', open: true }])
+    await app.flush()
+    const handoff = await app.request('GET', undefined, {}, unavailable)
+    assert.equal(handoff.status, 200)
+    assert.match(handoff.value.url, /\?token=t0k3n$/)
   } finally { app.dispose() }
 })
 

@@ -95,10 +95,17 @@ export interface LanAccessLoader {
   update(id: string, options: { config?: unknown }): Promise<void>
 }
 
-/** The host connection face used to mint an authenticated URL for the new origin. */
-export interface LanAccessHostConnection {
-  /** Append this process's launch token to a clean application URL. */
-  authenticatedUrl(baseUrl: string): string
+/**
+ * The Cordis event face used to observe the token provider's advertisement.
+ * `webserver/entry-url` is declared by `@deepseek-ai/dsh-host-webserver`, which
+ * this package consumes structurally rather than by import.
+ */
+export interface LanAccessEventContext {
+  on(
+    name: 'webserver/entry-url',
+    listener: (baseUrl: string, entries: readonly unknown[]) => void,
+    options: { global: boolean },
+  ): () => unknown
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -602,6 +609,47 @@ function outsideHmrTransaction<T>(ctx: Context, operation: () => T): T {
 }
 
 /**
+ * Global key holding the process launch token advertised by the token
+ * provider. A module-scope value would die with an HMR replacement, and the
+ * provider announces its entry URLs once per process, so the capture has to
+ * outlive the module instance that saw the event.
+ */
+const LAUNCH_TOKEN_KEY = '__dshLanAccessLaunchToken'
+
+/**
+ * Remember the process launch token from the advertised entry URLs.
+ *
+ * `@deepseek-ai/dsh-host-authentication-token` owns the launch token and
+ * publishes it by appending a `webserver/entry-url` entry; Connection no
+ * longer mints one (`authenticatedUrl` was removed in the 0.2.2 connection
+ * auth rework). The token is process-scoped, so capturing it once at startup
+ * is enough to mint the handoff URL for the LAN authority.
+ * @param entries - the advertisement's entry list, filled synchronously by every listener.
+ */
+function rememberLaunchToken(entries: readonly unknown[]): void {
+  for (const entry of entries) {
+    const url = (entry as { url?: unknown } | null)?.url
+    if (typeof url !== 'string') continue
+    try {
+      const token = new URL(url).searchParams.get('token')
+      if (token !== null && token !== '') {
+        const globals = globalThis as Record<string, unknown>
+        globals[LAUNCH_TOKEN_KEY] = token
+        return
+      }
+    } catch {
+      /* a malformed entry cannot carry a usable token */
+    }
+  }
+}
+
+/** The captured process launch token, when the provider has announced it. */
+function currentLaunchToken(): string | undefined {
+  const token = (globalThis as Record<string, unknown>)[LAUNCH_TOKEN_KEY]
+  return typeof token === 'string' && token !== '' ? token : undefined
+}
+
+/**
  * Mount the LAN-access controller.
  * @param ctx - host context (loader injected).
  */
@@ -668,6 +716,21 @@ export function apply(ctx: Context): void {
   const warn = (phase: string, error: unknown): void => {
     ctx.logger.warn('[dsh-lan-access] %s: %s', phase, error instanceof Error ? error.message : String(error))
   }
+
+  /**
+   * Capture the process launch token the token provider advertises once per
+   * process (see `rememberLaunchToken`). The listener is global: the
+   * advertisement's Cordis subject is the webserver instance, while this
+   * fiber injects only `loader`.
+   */
+  ctx.effect(() => {
+    const off = (ctx as unknown as LanAccessEventContext).on('webserver/entry-url', (_baseUrl, entries) => {
+      // Listener order decides who appends first, so read the finished list a
+      // turn later instead of trusting this listener's position.
+      setImmediate(() => rememberLaunchToken(entries))
+    }, { global: true })
+    return () => { off() }
+  }, 'dsh-lan-access: capture the launch token')
 
   /** Find the webserver loader entry by plugin name (its id is group-prefixed). */
   const webserverEntry = (): LanAccessLoaderEntry | undefined => {
@@ -860,13 +923,17 @@ export function apply(ctx: Context): void {
       writeJson(res, 503, { ok: false, error: { code: 'not-ready', message: 'webserver is not ready' } })
       return
     }
-    const connection = ctx.get('connection') as LanAccessHostConnection | undefined
-    if (connection === undefined) {
-      writeJson(res, 503, { ok: false, error: { code: 'unavailable', message: 'connection service is absent' } })
+    const token = currentLaunchToken()
+    if (token === undefined) {
+      // The provider advertises its entry URLs when WebApp becomes ready;
+      // before that (or on a build without the token provider) there is no
+      // authority-independent credential to hand over.
+      writeJson(res, 503, { ok: false, error: { code: 'unavailable', message: 'the process launch token has not been advertised yet' } })
       return
     }
-    const baseUrl = listenerUrl(selected, server.port, server.protocol === 'https:')
-    writeJson(res, 200, { ok: true, value: { url: connection.authenticatedUrl(baseUrl) } })
+    const targetUrl = new URL(listenerUrl(selected, server.port, server.protocol === 'https:'))
+    targetUrl.searchParams.set('token', token)
+    writeJson(res, 200, { ok: true, value: { url: targetUrl.href } })
   }
 
   /** One /lan-access request: GET reads state, POST persists and applies. */

@@ -2,7 +2,7 @@
 
 A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.2.3-alpha.2`** (the current release) — peers `^0.2.1-rc.2`, whose prerelease-aware matching also admits the `0.2.2` and `0.2.3` lines.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.3.0-rc.1`** (the current release) — peers `^0.3.0-rc.1`, whose prerelease-aware matching also admits the `0.3.0` release and later `0.3.x` patches.
 
 - **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
 - **Off** — binds `127.0.0.1` (loopback only).
@@ -30,7 +30,7 @@ devices can open:
 
 | Half | File | Role |
 | --- | --- | --- |
-| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind, the bind controller, and the `lanAccess` bind-host snapshot. The plugin restarts the webserver fiber itself only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. The bundle patch does not override the webserver row, and the restart runs outside any HMR transaction's async context — see [HMR-safe bind changes](#hmr-safe-bind-changes). |
+| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind (the launch token comes from the Token provider's `webserver/entry-url` advertisement), the bind controller, and the `lanAccess` bind-host snapshot. The plugin restarts the webserver fiber itself only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. The bundle patch does not override the webserver row, and the restart runs outside any HMR transaction's async context — see [HMR-safe bind changes](#hmr-safe-bind-changes). |
 | Client | `src/client/` | Registers the General-settings row (`settings.general.item`, order 15) with a native-styled switch, the concrete IPv4/IPv6 selector, the bound listener URL and copy button, and zh/en copy. A same-origin restart is polled; when the bind moves away from the current origin (which can never reconnect) the row navigates to the tokenized new address automatically, replacing the stuck DSH reconnect loop. |
 
 The route fence accepts loopback, the listener's concrete bind IP, or the deployment's trusted authorities read live from the connection row's resolved config. Cross-site requests are refused.
@@ -103,6 +103,15 @@ fence all ship inside the plugin.
 1. Open the local GUI and go to **Settings → General**.
 2. Select one available local IPv4 or IPv6 address and enable **LAN access**. Disable LAN access before changing the selection.
 3. The listener restarts on the selected address. The original loopback page loses that origin, so the row first asks the loopback-only handoff route for a tokenized target URL, then navigates there automatically: the launch token is exchanged for the new authority's session cookie and the app reconnects for real (no "Reconnecting…" loop). If the handoff is unavailable, the row falls back to showing the new address as a link. A fresh browser still needs the launch token printed by DSH; the displayed URL does not include it. HTTPS listeners retain TLS and use HTTPS URLs; IPv6 literals use brackets.
+
+   The handoff token is the process launch token that the harness's Token
+   provider (`@deepseek-ai/dsh-host-authentication-token`, part of the
+   standard Web composition) advertises through `webserver/entry-url` when
+   the app becomes ready; the plugin keeps it and appends it to the LAN URL.
+   A composition without that row, or a plugin first mounted later by an HMR
+   toggle, has no token until the next `dsh web` — the row then falls back
+   to the link.
+
 4. To return to loopback, disable LAN access and open the local address. Disabling from another machine disconnects it.
 
 The selected address is retained when LAN access is disabled. If the saved address is no longer on this machine (DHCP moved it, an adapter was removed), the plugin still enables on loopback and the row asks for a current address; the saved setting is kept until you choose one. The plugin also supplies a `crypto.randomUUID` polyfill for plain-HTTP LAN pages. The bind controller preserves the resolved listener's port, TLS and compression settings during a toggle: it copies the live fiber config and changes only `host`, so custom listener settings from later patch layers stay intact.
@@ -118,6 +127,11 @@ The selected address is retained when LAN access is disabled. If the saved addre
   remote LAN browser. A bind change started from a non-loopback page (rare —
   the selector is disabled while enabled) falls back to the plain address
   link, and you must supply the launch token printed by `dsh web`.
+- **The handoff needs the Token provider's advertisement.** The token is
+  captured once per process, when the app becomes ready; a profile that does
+  not mount `@deepseek-ai/dsh-host-authentication-token` (or a plugin mounted
+  after that point) cannot mint a URL for the new authority, and the row
+  shows the plain address link instead.
 - **A fresh browser on the new origin needs the launch token.** The URL shown
   in the row omits `?token=`, by design. The automatic handoff carries it only
   for the page that performed the switch.
@@ -135,12 +149,12 @@ The selected address is retained when LAN access is disabled. If the saved addre
 
 ## Upgrading from 0.1.x
 
-Version 0.4.1 runs on DeepSeek Harness `v0.2.3-alpha.2` (peers
-`^0.2.1-rc.2`, admitted on the `0.2.1` through `0.2.3` lines). The harness
-now gates each bundle by its declared DSH peer range, so this release is
-skipped on older harnesses — install the plugin version that matches the
-harness you run (0.2.0 was the `v0.1.7-rc.2` line). On the `0.2.1` through
-`0.2.3` lines, upgrade in place:
+Version 0.5.0 runs on DeepSeek Harness `v0.3.0-rc.1` (peers
+`^0.3.0-rc.1`, admitted on the `0.3.0` line). The harness gates each bundle
+by its declared DSH peer range, so this release is skipped on older
+harnesses — install the plugin version that matches the harness you run
+(0.4.1 was the `0.2.1`–`0.2.3` line, 0.3.0 was `0.2.1`, 0.2.0 was
+`v0.1.7-rc.2`). On the `0.3.0` line, upgrade in place:
 
 A full upgrade needs both halves (host + client) and a `dsh web` restart. The
 host half now owns its persistence, so the harness settings namespace is no
@@ -177,29 +191,58 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.2.3-alpha.2)
+### Harness compatibility (v0.3.0-rc.1)
 
 The `0.2.1` line added a plugin admission gate: before a profile imports a
 bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
 `@deepseek-ai/dsh-*` against the single runtime version and skips the bundle
 when any declared range does not match (prereleases participate in range
-matching). A plugin that declares only the previous harness line is therefore
-silently dropped at startup with a `skipping profile bundle` line. This
-release runs on the current `v0.2.3-alpha.2` runtime: every DSH peer is
-`^0.2.1-rc.2`, and prerelease matching admits the `0.2.2` and `0.2.3` lines,
-so the bundle is admitted on the `0.2.1` through `0.2.3` lines. The concrete-IP
-bind also calls `webServer.getOrigin()`, which first appears in
-`0.2.1-alpha.3`; the peer range deliberately excludes the earlier alphas
-where that method is absent.
+matching). A plugin that declares only an older harness line is therefore
+silently dropped at startup with a `skipping profile bundle` line, and the
+Plugin Manager reports it as `incompatible-version`. This release runs on the
+current `v0.3.0-rc.1` runtime: every DSH peer is `^0.3.0-rc.1`, which admits
+`v0.3.0-rc.1`, the `0.3.0` release and later `0.3.x` patches, and excludes
+the `0.2.x` line that 0.4.1 served. The concrete-IP bind also calls
+`webServer.getOrigin()` (0.2.1-alpha.3+), so the range stays above it.
 The host and client contracts it consumes (`webServer`, `settings`,
 `credentials`, `loader`, `connection`, `slots`, `locale`, and the
-`settings.general.item` slot) are current for this release. Rebuild `lib/`
-after upgrading.
+`settings.general.item` slot) are current for `v0.3.0-rc.1`, so the client
+half rebuilds byte-identically; the host half drops the removed
+`connection.authenticatedUrl` call (see below). Rebuild `lib/` after
+upgrading.
+
+### 0.3.0 upgrade notes
+
+DSH `v0.3.0-rc.1` collects the breaks of the `v0.2.3-alpha.3`,
+`v0.2.3-alpha.4`, and `v0.3.0-alpha.1` upgrade guides. None of them reaches a
+surface this plugin serves: chat node presentation, `ctx.emit` error
+aggregation, Session data/state APIs, Forge viewer queries, the
+`sessionPanelActivities` rename, and the removed `client-ui-rewind` bundle
+are outside it, and the services consumed here — `webServer` (`register`,
+`getOrigin`, `host`/`port`/`protocol`), `loader` entries and `fiber.update`,
+`settings`, `credentials`, the client `connection.isLoopback` handle,
+`slots`, and `locale` — kept the same shape. `WebRoute` gained an optional
+`auth` rule that defaults to required, which this plugin's routes already
+satisfy (they run behind the authenticated browser session and their own
+Host/Origin fence). The client shell's platform-module table is also
+unchanged (`react`, `react/jsx-runtime`, `react-dom`, `@deepseek-ai/cordis`,
+the client store, and the ui-slots/primitives/dockkit packages), so
+`lib/client.js` rebuilds byte-identically.
+
+One break does land in this dependency line and is fixed in 0.5.0: the 0.2.2
+connection auth rework removed `connection.authenticatedUrl`, so the loopback
+handoff had been minting no URL at all (the route answered 500 and the row
+fell back to the plain link). The Token provider now publishes its signed
+entry URL through `webserver/entry-url`; the host captures that process
+launch token at the advertisement and appends it to the LAN target, so the
+row navigates across the rebind again. `lib/index.js` changes;
+`lib/client.js` does not.
 
 ### Harness API changes this plugin tracks
 
 The harness replaced its standalone, file-backed settings provider with
-profile-backed Config forms in `v0.1.7-alpha.1`:
+profile-backed Config forms in `v0.1.7-alpha.1`, and moved browser-login URL
+minting from Connection to the Token provider in `v0.2.2-rc.2`:
 
 - `@deepseek-ai/dsh-settings` dropped `settings.register(ns, schema)` /
   `SettingsScope` (and the `dsh-settings-file` package) in favour of
@@ -217,6 +260,17 @@ profile-backed Config forms in `v0.1.7-alpha.1`:
   around the bind restart; the HMR README's contract (configuration watchers
   start outside the active transaction so later notifications can enter the
   queue) is the same requirement applied to a listener restart.
+- Connection stopped minting browser-login URLs in the `v0.2.2-rc.2`
+  connection-auth rework: `authenticatedUrl` (and `authorizeIndex`) moved to
+  `@deepseek-ai/dsh-host-authentication-token`, which publishes its signed
+  URL as a `webserver/entry-url` entry instead of through a service method.
+  The host half listens for that advertisement, keeps the process launch
+  token, and builds the handoff URL for the selected LAN authority itself.
+  The advertisement fires once per process (when WebApp becomes ready), so a
+  plugin mounted later by an HMR toggle has no token until the next
+  `dsh web`; the row then falls back to the tokenized link when the page
+  still has one. The capture lives on `globalThis`, so an HMR replacement of
+  the module keeps the token it saw.
 
 Earlier, the harness evolved the settings/connection APIs between
 `0.1.0-rc.5` and `0.1.5-alpha.1`; the plugin was updated accordingly:
