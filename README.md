@@ -2,7 +2,7 @@
 
 A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.3.0-rc.2`** (the current release) — peers `^0.3.0-rc.1`, whose prerelease-aware matching admits `v0.3.0-rc.2`, the `0.3.0` release and later `0.3.x` patches.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.3.0-rc.4`** (the current release) — peers `^0.3.0-rc.1`, whose prerelease-aware matching admits `v0.3.0-rc.1` through `v0.3.0-rc.4`, the `0.3.0` release and later `0.3.x` patches.
 
 - **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
 - **Off** — binds `127.0.0.1` (loopback only).
@@ -150,7 +150,7 @@ The selected address is retained when LAN access is disabled. If the saved addre
 
 ## Upgrading from 0.1.x
 
-Version 0.5.0 runs on DeepSeek Harness `v0.3.0-rc.2` (peers
+Version 0.5.0 runs on DeepSeek Harness `v0.3.0-rc.4` (peers
 `^0.3.0-rc.1`, admitted on the `0.3.0` line). The harness gates each bundle
 by its declared DSH peer range, so this release is skipped on older
 harnesses — install the plugin version that matches the harness you run
@@ -192,7 +192,7 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.3.0-rc.2)
+### Harness compatibility (v0.3.0-rc.4)
 
 The `0.2.1` line added a plugin admission gate: before a profile imports a
 bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
@@ -201,13 +201,13 @@ when any declared range does not match (prereleases participate in range
 matching). A plugin that declares only an older harness line is therefore
 silently dropped at startup with a `skipping profile bundle` line, and the
 Plugin Manager reports it as `incompatible-version`. This release runs on the
-current `v0.3.0-rc.2` runtime: every DSH peer is `^0.3.0-rc.1`, which admits
-`v0.3.0-rc.1`, `v0.3.0-rc.2`, the `0.3.0` release and later `0.3.x` patches,
-and excludes the `0.2.x` line that 0.4.1 served. The concrete-IP bind also calls
+current `v0.3.0-rc.4` runtime: every DSH peer is `^0.3.0-rc.1`, which admits
+`v0.3.0-rc.1` through `v0.3.0-rc.4`, the `0.3.0` release and later `0.3.x`
+patches, and excludes the `0.2.x` line that 0.4.1 served. The concrete-IP bind also calls
 `webServer.getOrigin()` (0.2.1-alpha.3+), so the range stays above it.
 The host and client contracts it consumes (`webServer`, `settings`,
 `credentials`, `loader`, `connection`, `slots`, `locale`, and the
-`settings.general.item` slot) are current for `v0.3.0-rc.2`, so the client
+`settings.general.item` slot) are current for `v0.3.0-rc.4`, so the client
 half rebuilds byte-identically; the host half drops the removed
 `connection.authenticatedUrl` call (see below). Rebuild `lib/` after
 upgrading.
@@ -243,6 +243,17 @@ DSH `v0.3.0-rc.2` adds upgrade guides for test Agent registration, Computer
 use native-build cleanup, the pi-ai 1.10.0 model catalog, and default image
 dimensions. None of them reaches this plugin's surfaces; the host and client
 contracts it consumes, and `lib/`, are unchanged.
+
+DSH `v0.3.0-rc.3` adds upgrade guides for per-Session allowed execution hosts
+and the `exec-host-policy` rename, workspace folders on execution hosts,
+reading Session history through `session/events`, and the workflow/Ralph tool
+removal. None of them reaches this plugin's surfaces; the host and client
+contracts it consumes, and `lib/`, are unchanged.
+
+DSH `v0.3.0-rc.4` changes no API used by this plugin: the packages behind
+`webServer`, `settings`, `credentials`, `loader`, `connection`, `slots`,
+`locale`, and `settings.general.item` only received version bumps, so `lib/`
+needs no rebuild for it.
 
 ### Harness API changes this plugin tracks
 
