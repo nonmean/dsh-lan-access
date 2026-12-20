@@ -30,7 +30,7 @@ devices can open:
 
 | Half | File | Role |
 | --- | --- | --- |
-| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a loopback-only `/lan-access/handoff` that mints the tokenized target URL before the rebind (the launch token comes from the Token provider's `webserver/entry-url` advertisement), the bind controller, and the `lanAccess` bind-host snapshot. The plugin restarts the webserver fiber itself only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. The bundle patch does not override the webserver row, and the restart runs outside any HMR transaction's async context — see [HMR-safe bind changes](#hmr-safe-bind-changes). |
+| Host | `src/index.ts` | Owns a plugin-local persisted flag (`$DSH_HOME/lan-access.json`), the fenced `/lan-access` JSON route (GET state / POST set), a `/lan-access/handoff` route (loopback or the currently bound origin only) that mints the tokenized target URL before the rebind (the launch token comes from the Token provider's `webserver/entry-url` advertisement), the bind controller, and the `lanAccess` bind-host snapshot. The plugin restarts the webserver fiber itself only when the bind differs, using `fiber.update(config, noSave)`: the no-save path keeps the composed tree out of `cordis.yml`, which would otherwise trigger an HMR subtree reload. The bundle patch does not override the webserver row, and the restart runs outside any HMR transaction's async context — see [HMR-safe bind changes](#hmr-safe-bind-changes). |
 | Client | `src/client/` | Registers the General-settings row (`settings.general.item`, order 15) with a native-styled switch, the concrete IPv4/IPv6 selector, the bound listener URL and copy button, and zh/en copy. A same-origin restart is polled; when the bind moves away from the current origin (which can never reconnect) the row navigates to the tokenized new address automatically, replacing the stuck DSH reconnect loop. |
 
 The route fence accepts loopback, the listener's concrete bind IP, or the deployment's trusted authorities read live from the connection row's resolved config. Cross-site requests are refused.
@@ -101,8 +101,8 @@ fence all ship inside the plugin.
 ## Use
 
 1. Open the local GUI and go to **Settings → General**.
-2. Select one available local IPv4 or IPv6 address and enable **LAN access**. Disable LAN access before changing the selection.
-3. The listener restarts on the selected address. The original loopback page loses that origin, so the row first asks the loopback-only handoff route for a tokenized target URL, then navigates there automatically: the launch token is exchanged for the new authority's session cookie and the app reconnects for real (no "Reconnecting…" loop). If the handoff is unavailable, the row falls back to showing the new address as a link. A fresh browser still needs the launch token printed by DSH; the displayed URL does not include it. HTTPS listeners retain TLS and use HTTPS URLs; IPv6 literals use brackets.
+2. Select one available local IPv4 or IPv6 address and enable **LAN access**. To change the address while it is on, pick another address in **Bind address**: the listener rebinds and the page follows the handoff automatically.
+3. The listener restarts on the selected address. The page on the old origin loses it, so the row first asks the handoff route for a tokenized target URL, then navigates there automatically: the launch token is exchanged for the new authority's session cookie and the app reconnects for real (no "Reconnecting…" loop). If the handoff is unavailable, the row falls back to showing the new address as a link. A fresh browser still needs the launch token printed by DSH; the displayed URL does not include it. HTTPS listeners retain TLS and use HTTPS URLs; IPv6 literals use brackets.
 
    The handoff token is the process launch token that the harness's Token
    provider (`@deepseek-ai/dsh-host-authentication-token`, part of the
@@ -122,11 +122,11 @@ The selected address is retained when LAN access is disabled. If the saved addre
   returns to `127.0.0.1`, which only exists on the server machine, so the
   remote tab keeps retrying a dead origin. Re-enable from the server machine
   (or the loopback page); the row states this when it applies.
-- **The automatic handoff is loopback-only.** The process launch token is
-  minted into the target URL only for a loopback page, so it never leaks to a
-  remote LAN browser. A bind change started from a non-loopback page (rare —
-  the selector is disabled while enabled) falls back to the plain address
-  link, and you must supply the launch token printed by `dsh web`.
+- **The automatic handoff needs the served origin.** The process launch token
+  is minted into the target URL only for the loopback page or a page served
+  from the address currently bound, so it never leaks to another LAN authority.
+  A bind change started from a trusted hostname alias falls back to the plain
+  address link, and you must supply the launch token printed by `dsh web`.
 - **The handoff needs the Token provider's advertisement.** The token is
   captured once per process, when the app becomes ready; a profile that does
   not mount `@deepseek-ai/dsh-host-authentication-token` (or a plugin mounted
@@ -137,7 +137,8 @@ The selected address is retained when LAN access is disabled. If the saved addre
   for the page that performed the switch.
 - **One concrete address, never a wildcard.** The listener binds exactly one
   selected IPv4/IPv6 address; `0.0.0.0`, `::`, link-local, and OS-temporary
-  IPv6 addresses are never offered. Change the selection by disabling first.
+  IPv6 addresses are never offered. Selecting a new address rebinds to that
+  single interface.
 - **Other tabs on the old origin do not follow.** Only the page that toggles
   navigates to the new origin. Any other tab still open on the old address
   keeps retrying until it is refreshed at the new address or closed.
@@ -332,9 +333,9 @@ This copies `patches/dsh-better-sidebar.patch` into the profile's
   `--host 0.0.0.0` for the same reason: the listener exposes the agent's tools to the selected network. Only enable it on a trusted network.
 - The toggle is only reachable through the fenced route, and disabling from a
   remote machine cuts that machine off (expected — re-enable locally).
-- `/lan-access/handoff` returns the process launch token, so it refuses every
-  non-loopback Host header: a remote LAN page never receives the token and
-  cannot mint a cookie for another authority.
+- `/lan-access/handoff` returns the process launch token, so it accepts only
+  the loopback Host or the address currently bound by the listener: any other
+  LAN authority is refused and cannot mint a cookie for another authority.
 - The bind survives plugin reloads and patch re-applies; a full process
   restart re-applies the persisted value at boot.
 

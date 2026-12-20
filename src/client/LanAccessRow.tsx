@@ -276,9 +276,9 @@ export function LanAccessRow(_props: LanAccessRowProps) {
     return () => { window.clearTimeout(timer) }
   }, [autoReconnect])
 
-  /** Apply one toggle; poll only when the page's own origin survives the rebind. */
-  const toggle = useCallback(async (next: boolean): Promise<void> => {
-    if (next && bindHost === '') {
+  /** Apply one toggle or address change; poll only when the page's own origin survives the rebind. */
+  const apply = useCallback(async (next: boolean, hostSelection: string = bindHost): Promise<void> => {
+    if (next && hostSelection === '') {
       setError(translate('chooseAddress'))
       return
     }
@@ -287,23 +287,24 @@ export function LanAccessRow(_props: LanAccessRowProps) {
     setNotice(null)
     setAutoReconnect(false)
     handoffRef.current = null
-    const targetHost = next ? bindHost : '127.0.0.1'
+    const persistedHost = next ? hostSelection : bindHost
+    const targetHost = next ? hostSelection : '127.0.0.1'
     // The listener binds one concrete address. A page served from another
     // address loses the server when the bind moves and cannot poll for the
     // result; only a restart on this page's own origin is observable.
-    const originSurvives = originSurvivesRebind(pageHostname(), next, bindHost)
+    const originSurvives = originSurvivesRebind(pageHostname(), next, hostSelection)
     // The launch token is process-scoped; reboundTarget carries it across the
     // origin change when the current URL still has it.
-    const target = next ? reboundTarget(window.location.href, bindHost) : undefined
+    const target = next ? reboundTarget(window.location.href, hostSelection) : undefined
     const targetOrigin = target?.origin ?? null
     setReconnectUrl(targetOrigin)
     setReconnectHref(target?.href ?? null)
     // The POST response is lost when the rebind restarts the server, so mint
     // the tokenized target URL now, while this origin can still answer.
-    const handoff = next && !originSurvives ? await getHandoffUrl(bindHost) : null
+    const handoff = next && !originSurvives ? await getHandoffUrl(hostSelection) : null
     try {
       try {
-        await setEnabled(next, bindHost || undefined)
+        await setEnabled(next, persistedHost || undefined)
       } catch (error) {
         // The rebind restarts the web server mid-request, which cuts the
         // POST's own connection: the write may still have landed, so a
@@ -315,11 +316,12 @@ export function LanAccessRow(_props: LanAccessRowProps) {
         // The host persisted the write before rebinding, and this origin will
         // not answer again. Reflect the change and guide the user instead of
         // waiting out a reconnect that can never succeed.
+        if (next) setBindHost(hostSelection)
         setState(prev => prev === null ? prev : {
           ...prev,
           enabled: next,
           host: targetHost,
-          bindHost: next ? bindHost : prev.bindHost,
+          bindHost: next ? hostSelection : prev.bindHost,
           pending: false,
           url: next ? targetOrigin : null,
         })
@@ -368,7 +370,7 @@ export function LanAccessRow(_props: LanAccessRowProps) {
   const ready = state?.ready === true && !busy
   const addresses = state?.addresses ?? []
   const hasAddress = addresses.includes(bindHost)
-  const selectDisabled = !ready || enabled
+  const selectDisabled = !ready
   const copyUrl = (): void => {
     if (state?.url === null || state?.url === undefined) return
     void navigator.clipboard?.writeText(state.url).then(() => {
@@ -391,10 +393,19 @@ export function LanAccessRow(_props: LanAccessRowProps) {
             <select
               value={bindHost}
               disabled={selectDisabled}
-              onChange={(event) => { setBindHost(event.currentTarget.value); setNotice(null); setAutoReconnect(false) }}
+              onChange={(event) => {
+                const nextHost = event.currentTarget.value
+                setNotice(null)
+                setAutoReconnect(false)
+                if (enabled) {
+                  if (nextHost !== '') void apply(true, nextHost)
+                } else {
+                  setBindHost(nextHost)
+                }
+              }}
               style={{ ...selectStyle, opacity: selectDisabled ? 0.6 : 1, cursor: selectDisabled ? 'default' : 'pointer' }}
             >
-              <option value="">{translate('chooseAddress')}</option>
+              <option value="" disabled={enabled}>{translate('chooseAddress')}</option>
               {bindHost !== '' && !hasAddress && <option value={bindHost}>{bindHost}</option>}
               {addresses.map(address => <option key={address} value={address}>{address}</option>)}
             </select>
@@ -433,7 +444,7 @@ export function LanAccessRow(_props: LanAccessRowProps) {
         checked={enabled}
         disabled={!ready || (!enabled && !hasAddress)}
         label={translate('title')}
-        onChange={(next) => { void toggle(next) }}
+        onChange={(next) => { void apply(next) }}
       />
     </div>
   )

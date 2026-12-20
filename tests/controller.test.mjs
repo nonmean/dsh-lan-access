@@ -115,23 +115,31 @@ test('enable and disable preserve TLS/compression and admit only the selected bi
 })
 
 
-test('mints a loopback-only tokenized handoff URL for the selected bind', async t => {
+test('mints a tokenized handoff URL for the loopback and currently bound origins', async t => {
   const bindHost = availableAddresses()[0]
   if (bindHost === undefined) return t.skip('no non-loopback interface')
   const app = mount({ enabled: false })
   try {
     const authority = bindHost.includes(':') ? `[${bindHost}]:3080` : `${bindHost}:3080`
+    const handoffPath = `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`
     // Until the token provider advertises its entry URL, there is no
     // process-scoped credential to hand to the new authority.
-    assert.equal((await app.request('GET', undefined, {}, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)).status, 503)
+    assert.equal((await app.request('GET', undefined, {}, handoffPath)).status, 503)
     app.announce([{ label: 'dsh web', url: 'http://127.0.0.1:3080/?token=test-token', open: true }])
     await app.flush()
-    const handoff = await app.request('GET', undefined, {}, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)
+    const handoff = await app.request('GET', undefined, {}, handoffPath)
     assert.equal(handoff.status, 200)
     assert.equal(handoff.value.url, `https://${authority}/?token=test-token`)
-    // A remote LAN page must not receive the process launch token.
-    const remote = await app.request('GET', undefined, { host: authority }, `/lan-access/handoff?host=${encodeURIComponent(bindHost)}`)
+    // While the server listens on loopback, a page claiming the LAN authority
+    // must not receive the process launch token.
+    const remote = await app.request('GET', undefined, { host: authority }, handoffPath)
     assert.equal(remote.status, 403)
+    // Once serving the LAN address, that authenticated page may hand off to
+    // the newly selected address.
+    assert.equal((await app.request('POST', { enabled: true, bindHost })).status, 200)
+    const served = await app.request('GET', undefined, { host: authority }, handoffPath)
+    assert.equal(served.status, 200)
+    assert.equal(served.value.url, `https://${authority}/?token=test-token`)
     // Only current interface literals are accepted, and the host is required.
     assert.equal((await app.request('GET', undefined, {}, '/lan-access/handoff?host=0.0.0.0')).status, 400)
     assert.equal((await app.request('GET', undefined, {}, '/lan-access/handoff')).status, 400)

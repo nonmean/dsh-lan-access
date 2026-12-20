@@ -886,9 +886,9 @@ export function apply(ctx: Context): void {
 
   /**
    * Mint the authenticated URL the page should navigate to after a bind move.
-   * Only the loopback page may ask: it is the machine that can reach the new
-   * concrete address, and the process launch token must not leak to a remote
-   * LAN browser.
+   * The loopback page or the page served from the currently bound address may
+   * ask: it already holds access to this listener, and the process launch
+   * token must not leak to any other authority.
    */
   async function handleHandoff(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const server = serverOf()
@@ -902,8 +902,17 @@ export function apply(ctx: Context): void {
     }
     const hostHeader = header(req.headers, 'host')
     const hostUrl = hostHeader === undefined ? undefined : parseAuthority(hostHeader)
-    if (hostUrl === undefined || !isLoopbackHostname(hostUrl.hostname)) {
-      writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'handoff is only available to the loopback page' } })
+    // Loopback always qualifies; a page already served from the currently
+    // bound address qualifies too, so changing the address from a LAN page
+    // hands off to the new origin instead of stranding it without a token.
+    const boundHostname = server === undefined
+      ? undefined
+      : new URL(listenerUrl(server.host, 80, false)).hostname
+    const servedOrigin = hostUrl !== undefined
+      && (isLoopbackHostname(hostUrl.hostname)
+        || (boundHostname !== undefined && hostUrl.hostname === boundHostname))
+    if (!servedOrigin) {
+      writeJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'handoff is only available from the served origin' } })
       return
     }
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
