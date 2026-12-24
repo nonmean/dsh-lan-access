@@ -2,7 +2,7 @@
 
 A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.3.0-rc.4`** (the current release) — peers `^0.3.0-rc.1`, whose prerelease-aware matching admits `v0.3.0-rc.1` through `v0.3.0-rc.4`, the `0.3.0` release and later `0.3.x` patches.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.4.0-alpha.1`** — `engines.dsh: ^0.4.0-alpha.1` (DSH peers `^0.4.0-alpha.1`), whose prerelease-aware matching admits `v0.4.0-alpha.1` and later `0.4.0` alpha/prerelease builds, the `0.4.0` release and later `0.4.x` patches.
 
 - **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
 - **Off** — binds `127.0.0.1` (loopback only).
@@ -150,12 +150,13 @@ The selected address is retained when LAN access is disabled. If the saved addre
 
 ## Upgrading from 0.1.x
 
-Version 0.5.0 runs on DeepSeek Harness `v0.3.0-rc.4` (peers
-`^0.3.0-rc.1`, admitted on the `0.3.0` line). The harness gates each bundle
-by its declared DSH peer range, so this release is skipped on older
-harnesses — install the plugin version that matches the harness you run
-(0.4.1 was the `0.2.1`–`0.2.3` line, 0.3.0 was `0.2.1`, 0.2.0 was
-`v0.1.7-rc.2`). On the `0.3.0` line, upgrade in place:
+Version 0.6.0 runs on DeepSeek Harness `v0.4.0-alpha.1` (`engines.dsh`
+`^0.4.0-alpha.1`, DSH peers `^0.4.0-alpha.1`, admitted on the `0.4.0` line).
+The harness gates each bundle by `engines.dsh` when present, else by its DSH
+peer ranges, so this release is skipped on older harnesses — install the
+plugin version that matches the harness you run (0.5.0 was the `0.3.0`
+line, 0.4.1 was the `0.2.1`–`0.2.3` line, 0.3.0 was `0.2.1`, 0.2.0 was
+`v0.1.7-rc.2`). On the `0.4.0` line, upgrade in place:
 
 A full upgrade needs both halves (host + client) and a `dsh web` restart. The
 host half now owns its persistence, so the harness settings namespace is no
@@ -192,25 +193,51 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.3.0-rc.4)
+### Harness compatibility (v0.4.0-alpha.1)
 
 The `0.2.1` line added a plugin admission gate: before a profile imports a
-bundle, DSH checks that bundle's `peerDependencies` on `@deepseek-ai/dsh` and
-`@deepseek-ai/dsh-*` against the single runtime version and skips the bundle
-when any declared range does not match (prereleases participate in range
-matching). A plugin that declares only an older harness line is therefore
-silently dropped at startup with a `skipping profile bundle` line, and the
-Plugin Manager reports it as `incompatible-version`. This release runs on the
-current `v0.3.0-rc.4` runtime: every DSH peer is `^0.3.0-rc.1`, which admits
-`v0.3.0-rc.1` through `v0.3.0-rc.4`, the `0.3.0` release and later `0.3.x`
-patches, and excludes the `0.2.x` line that 0.4.1 served. The concrete-IP bind also calls
+bundle, DSH checks the bundle's declared DSH requirements against the single
+runtime version and skips the bundle when any declared range does not match
+(prereleases participate in range matching); with an `engines.dsh` range
+present, that range alone decides and DSH peers are ignored. A plugin that
+declares only an older harness line is therefore silently dropped at startup
+with a `skipping profile bundle` line, and the Plugin Manager reports it as
+`incompatible-version`. This release declares `engines.dsh: ^0.4.0-alpha.1`
+and every DSH peer `^0.4.0-alpha.1`, which admits `v0.4.0-alpha.1`, later
+`0.4.0` prerelease builds, the `0.4.0` release and later `0.4.x` patches, and
+excludes the `0.3.x` line that 0.5.0 served. The concrete-IP bind also calls
 `webServer.getOrigin()` (0.2.1-alpha.3+), so the range stays above it.
 The host and client contracts it consumes (`webServer`, `settings`,
 `credentials`, `loader`, `connection`, `slots`, `locale`, and the
-`settings.general.item` slot) are current for `v0.3.0-rc.4`, so the client
-half rebuilds byte-identically; the host half drops the removed
-`connection.authenticatedUrl` call (see below). Rebuild `lib/` after
-upgrading.
+`settings.general.item` slot) are current for `v0.4.0-alpha.1`, so neither
+bundle changes for this release and `lib/` needs no rebuild.
+
+### 0.4.0-alpha.1 upgrade notes
+
+No upgrade guide from `v0.3.0-rc.4` or `v0.4.0-alpha.1` reaches a surface
+this plugin serves:
+
+- `v0.3.0-rc.4` guides cover the credentials entry being required at startup,
+  Agent factory start/resume, the `agent/request-finish` event, compaction
+  policy fields, Computer Use options, the worktree panel split, Session
+  directories, persistence deletion members, SSH connect timeouts, subagent
+  results, and the native/PTC tool registry. The credential store is already
+  part of the standard Web composition; this plugin only reads
+  `ctx.credentials` through its fenced RPC helper.
+- `v0.4.0-alpha.1` guides cover associated Cordis service keys moving to
+  `:` (`remote:<namespace>`, `connection:authentication`,
+  `uiSession:sessionStatus`), `ctx.on()`/`ctx.once()` taking an
+  `EventOptions` object, auxiliary models, Workspace environments/id-based
+  schedules, and several package-specific removals. This plugin uses no
+  associated service keys, and its sole `ctx.on` call already passes
+  `{ global: true }` as the options object.
+
+The consumed package APIs themselves are unchanged across the release delta:
+the webserver, settings, credentials, client locale, ui-slots, and client
+connection interfaces this plugin reads only received version bumps (the
+connection change is the internal `connection:authentication` rename). The
+Cordis listener-options and associated-key changes are compatible with the
+current code, so `lib/index.js` and `lib/client.js` stay byte-identical.
 
 ### 0.3.0 upgrade notes
 
