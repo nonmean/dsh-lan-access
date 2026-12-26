@@ -2,7 +2,7 @@
 
 A DeepSeek Harness Web plugin that adds an explicit local IP selection and **LAN access** toggle to Settings → General. Requires Node.js 22.19+ or 24+.
 
-> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.4.0-alpha.1`** — `engines.dsh: ^0.4.0-alpha.1` (DSH peers `^0.4.0-alpha.1`), whose prerelease-aware matching admits `v0.4.0-alpha.1` and later `0.4.0` alpha/prerelease builds, the `0.4.0` release and later `0.4.x` patches.
+> **Tested with [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `v0.4.0-rc.1`** — `engines.dsh: ^0.4.0-alpha.1` (DSH peers `^0.4.0-alpha.1`), whose prerelease-aware matching admits `v0.4.0-alpha.1` through `v0.4.0-rc.1`, the `0.4.0` release and later `0.4.x` patches.
 
 - **On** — binds one selected IPv4 or IPv6 address assigned to this machine. Other devices can use that address; the loopback listener is replaced.
 - **Off** — binds `127.0.0.1` (loopback only).
@@ -150,7 +150,7 @@ The selected address is retained when LAN access is disabled. If the saved addre
 
 ## Upgrading from 0.1.x
 
-Version 0.6.0 runs on DeepSeek Harness `v0.4.0-alpha.1` (`engines.dsh`
+Version 0.6.0 runs on DeepSeek Harness `v0.4.0-rc.1` (`engines.dsh`
 `^0.4.0-alpha.1`, DSH peers `^0.4.0-alpha.1`, admitted on the `0.4.0` line).
 The harness gates each bundle by `engines.dsh` when present, else by its DSH
 peer ranges, so this release is skipped on older harnesses — install the
@@ -193,7 +193,7 @@ modification of the DSH checkout**:
 - **`crypto.randomUUID` does not exist on plain-HTTP LAN origins.** The
   bundle installs a `getRandomValues`-based polyfill (same CSPRNG).
 
-### Harness compatibility (v0.4.0-alpha.1)
+### Harness compatibility (v0.4.0-rc.1)
 
 The `0.2.1` line added a plugin admission gate: before a profile imports a
 bundle, DSH checks the bundle's declared DSH requirements against the single
@@ -203,14 +203,50 @@ present, that range alone decides and DSH peers are ignored. A plugin that
 declares only an older harness line is therefore silently dropped at startup
 with a `skipping profile bundle` line, and the Plugin Manager reports it as
 `incompatible-version`. This release declares `engines.dsh: ^0.4.0-alpha.1`
-and every DSH peer `^0.4.0-alpha.1`, which admits `v0.4.0-alpha.1`, later
-`0.4.0` prerelease builds, the `0.4.0` release and later `0.4.x` patches, and
-excludes the `0.3.x` line that 0.5.0 served. The concrete-IP bind also calls
+and every DSH peer `^0.4.0-alpha.1`, which admits `v0.4.0-alpha.1` through
+`v0.4.0-rc.1`, the `0.4.0` release and later `0.4.x` patches, and excludes
+the `0.3.x` line that 0.5.0 served. The concrete-IP bind also calls
 `webServer.getOrigin()` (0.2.1-alpha.3+), so the range stays above it.
 The host and client contracts it consumes (`webServer`, `settings`,
 `credentials`, `loader`, `connection`, `slots`, `locale`, and the
-`settings.general.item` slot) are current for `v0.4.0-alpha.1`, so neither
+`settings.general.item` slot) are current for `v0.4.0-rc.1`, so neither
 bundle changes for this release and `lib/` needs no rebuild.
+
+### 0.4.0-rc.1 upgrade notes
+
+No upgrade guide from `v0.4.0-alpha.1` to `v0.4.0-rc.1` reaches a surface
+this plugin serves:
+
+- `v0.4.0-alpha.1` guides (the step to `v0.4.0-alpha.2`) cover the agent
+  carrier removal, auxiliary models, compaction pressure trigger, Cordis
+  associated service keys and event options, JobRegistry detach, file-preview
+  removal, the pi-ai 1.11 model catalog, subagent parent options, and
+  Workspace client environments/environment storage/identity by id. This
+  plugin uses no associated service keys or removed exports, and its sole
+  `ctx.on` call already passes `{ global: true }` as its options object.
+- `v0.4.0-alpha.2` guides (the step to `v0.4.0-alpha.3`) cover
+  `ctx.agents.create()` replacing `ctx.agentLoop.create()`, client commands,
+  conversation scroll marks, the `std:timer` service rename, Computer Use
+  helper builds, Workspace Files `WorkspaceLocation`, Forge service domains,
+  the input trigger, PTC execution mode removal, session search endpoint and
+  service changes, subagent forks, the team menu default, transcript width
+  variables, and workspace stop session ids. None touches the plugin's
+  services, routes, client slot, or stored state; it injects neither `timer`,
+  `agentLoop`, `sessionSearch`, `ptc`, Workspace Files, nor Forge.
+- `v0.4.0-alpha.3` has one guide (the step to `v0.4.0-rc.1`):
+  `llm-type-map-declarations` moves TypeScript module augmentations to
+  `@deepseek-ai/dsh-llm/types`. This plugin imports no `dsh-llm` package and
+  declares no LLM map entries, so runtime and type checking are unaffected.
+
+The consumed package APIs themselves are unchanged across the release delta:
+`dsh-host-webserver`, `dsh-settings`, `dsh-credentials`, `dsh-client-locale`,
+`dsh-client-ui-slots`, and `dsh-client-connection` only received version
+bumps, apart from a type-only `Context.connection` merge declaration added in
+`dsh-client-connection`; `dsh-hmr` internally switches its injected timer key
+to `std:timer` without changing its transaction API. Type checking, the test
+suite, and a rebuild against `v0.4.0-rc.1` all pass, and `lib/index.js`,
+`lib/client.js`, and `lib/client.js.map` stay byte-identical, so `lib/` needs
+no rebuild.
 
 ### 0.4.0-alpha.1 upgrade notes
 
